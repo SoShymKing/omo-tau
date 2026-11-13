@@ -410,16 +410,19 @@ describe('chat attachments in the real browser renderer', () => {
     }
   });
 
-  test('composer image cards contain the complete image and keep Remove visible', async () => {
-    const result = await evaluate(() => {
+  test('composer images stay compact, natural and wrapping with visible Remove', async () => {
+    const result = await evaluate(async () => {
       const previews = document.createElement('div');
       previews.className = 'image-previews';
       previews.style.width = '280px';
-      for (let i = 0; i < 3; i++) {
+      for (const [width, height] of [[1600, 64], [400, 800], [40, 24]]) {
         const card = document.createElement('div');
         card.className = 'image-preview';
         const image = document.createElement('img');
-        image.src = `data:${imageBlock.mimeType};base64,${imageBlock.data}`;
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        image.src = canvas.toDataURL();
         const remove = document.createElement('button');
         remove.className = 'image-preview-remove';
         remove.setAttribute('aria-label', 'Remove');
@@ -428,21 +431,28 @@ describe('chat attachments in the real browser renderer', () => {
         previews.appendChild(card);
       }
       document.body.appendChild(previews);
+      await Promise.all([...previews.querySelectorAll('img')].map(image => image.decode()));
       const cards = [...previews.children].map(card => card.getBoundingClientRect());
       const remove = previews.querySelector('button');
       const style = getComputedStyle(remove);
       const result = {
-        square: cards.every(card => Math.abs(card.width - card.height) < 1 && card.width <= 160),
+        compact: cards.every(card => card.height === 80),
+        natural: [...previews.querySelectorAll('img')].every(image => {
+          const rect = image.getBoundingClientRect();
+          return rect.width <= image.naturalWidth && rect.height <= image.naturalHeight
+            && Math.abs(rect.width - rect.height * image.naturalWidth / image.naturalHeight) < 1;
+        }),
         wraps: cards[2].top > cards[0].top,
         fits: previews.scrollWidth <= previews.clientWidth,
         contain: getComputedStyle(previews.querySelector('img')).objectFit,
         removeVisible: style.opacity === '1' && remove.offsetWidth >= 44 && remove.offsetHeight >= 44,
+        smallBacking: getComputedStyle(remove, '::before').width === '20px',
       };
       remove.click();
       return { ...result, remaining: previews.children.length };
     });
-    expect(result).toEqual({ square: true, wraps: true, fits: true, contain: 'contain',
-      removeVisible: true, remaining: 2 });
+    expect(result).toEqual({ compact: true, natural: true, wraps: true, fits: true, contain: 'contain',
+      removeVisible: true, smallBacking: true, remaining: 2 });
   });
 
   test('text files show their contents as text and expose downloads only in the viewer', async () => {
