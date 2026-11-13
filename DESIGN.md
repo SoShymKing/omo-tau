@@ -58,9 +58,25 @@ bubble to their content. Use 8px card padding and the neutral border/glass/radiu
 The thumbnail button has a 44px minimum touch target and centers smaller images
 without stretching them. Multiple images and long text wrap within the message.
 File labels retain their own row.
-Composer images keep their existing square card size and contained image.
-Their Remove control stays visible with a 44px touch target. File chips keep
-their existing compact shape. Add no card entrance or scale animation.
+Layout: composer attachments - compact previews wrap across the available width
+using cluster (https://github.com/changeroa/StyleGallery/blob/main/patterns/in-line-grouping/cluster.md)
+inside a bounded region; scroll owner: #image-previews; anti-patterns:
+square image frames, horizontal scrolling, and unbounded composer growth.
+Composer cards use --composer-preview-height: 80px, --composer-preview-width: 258px
+(240px image plus 8px padding and 1px border on each side), and the existing
+--panel-space-sm: 8px, --attachment-gap: 12px and --panel-target: 44px.
+Images retain natural proportions without upscaling, with automatic dimensions
+and a maximum height inside the padded card. The region shows at most two rows
+plus their gap and bottom padding (180px), then scrolls vertically.
+Primary action: Send. Information priorities: draft, selected attachments, Remove.
+Required content: every selected image, file chip, filename, Remove and Send.
+Left out on purpose: square frames, image enlargement and oversized Remove backing.
+Remove stays visible with a 44px touch target and --composer-remove-size: 20px backing, using
+--bg-solid and --text-primary with visible
+keyboard focus. Hover and pressed backing blend primary ink into the solid surface.
+The input bubble and textarea may shrink at narrow widths so Send remains visible.
+File chips keep their existing compact shape and filename behavior.
+Add no card entrance or scale animation.
 Chat shows only the image preview or a 44px file button, never a Download action.
 Clicking opens a native modal with filename, Download and Close controls.
 Images are enlarged without cropping. Files show size and safe text/image/PDF

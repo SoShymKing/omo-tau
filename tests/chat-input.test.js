@@ -102,17 +102,20 @@ describe('chat input in the real application', () => {
         resolve(true);
       });
       observer.observe(previews, { childList: true });
-      const bytes = Uint8Array.from(atob(
-        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a/csAAAAASUVORK5CYII=',
-      ), character => character.charCodeAt(0));
       const transfer = new DataTransfer();
       for (let i = 0; i < window.qaAttachmentCount; i++) {
+        const canvas = document.createElement('canvas');
+        [canvas.width, canvas.height] = [[1600, 64], [800, 500], [400, 800], [40, 24]][i % 4];
+        const bytes = Uint8Array.from(atob(canvas.toDataURL().split(',')[1]),
+          character => character.charCodeAt(0));
         transfer.items.add(new File([bytes], `pixel-${i}.png`, { type: 'image/png' }));
       }
       const input = document.getElementById('image-input');
       input.files = transfer.files;
       input.dispatchEvent(new Event('change'));
     }));
+    await evaluate(() => Promise.all([...document.querySelectorAll('#image-previews img')]
+      .map(image => image.decode())).then(() => true));
   }
 
   async function atBottom(action) {
@@ -286,19 +289,44 @@ describe('chat input in the real application', () => {
     }))).toEqual({ sent: ['(see attached image)'], images: [1], errors: [] });
   });
 
-  test.each([390, 1440])('multiple selected images remain attached after the picker clears at width %i', async width => {
+  test.each([320, 390, 1440])('multiple images wrap within two rows and remain removable and sendable at width %i', async width => {
     await open(width, width === 390);
-    await attachImage(3);
+    await attachImage(30);
     expect(await evaluate(() => ({
       previews: document.querySelectorAll('#image-previews .image-preview').length,
       selectedFiles: document.getElementById('image-input').files.length,
-    }))).toEqual({ previews: 3, selectedFiles: 0 });
-    await view.click('.image-preview-remove');
+    }))).toEqual({ previews: 30, selectedFiles: 0 });
+    expect(await evaluate(() => {
+      const previews = document.getElementById('image-previews');
+      const cards = [...previews.children].map(card => card.getBoundingClientRect());
+      const send = document.getElementById('send-btn').getBoundingClientRect();
+      return {
+        bounded: previews.getBoundingClientRect().height <= 180,
+        vertical: previews.scrollHeight > previews.clientHeight,
+        fits: previews.scrollWidth <= previews.clientWidth,
+        wraps: cards.at(-1).top > cards[0].top,
+        compact: cards.every(card => card.height <= 80),
+        fullWidth: previews.getBoundingClientRect().width === previews.parentElement.clientWidth
+          - parseFloat(getComputedStyle(previews.parentElement).paddingLeft)
+          - parseFloat(getComputedStyle(previews.parentElement).paddingRight),
+        sendVisible: send.left >= 0 && send.right <= innerWidth
+          && send.top >= 0 && send.bottom <= innerHeight,
+      };
+    })).toEqual({ bounded: true, vertical: true, fits: true, wraps: true,
+      compact: true, fullWidth: true, sendVisible: true });
+    await evaluate(() => {
+      const previews = document.getElementById('image-previews');
+      previews.scrollTop = previews.scrollHeight;
+      return true;
+    });
+    expect(await evaluate(() => document.getElementById('image-previews').scrollTop)).toBeGreaterThan(0);
+    await view.click('#image-previews .image-preview:last-child .image-preview-remove');
     await view.click('#send-btn');
     expect(await evaluate(() => ({
       images: qaImageCounts, previews: document.querySelectorAll('#image-previews .image-preview').length,
       errors: qaErrors,
-    }))).toEqual({ images: [2], previews: 0, errors: [] });
+      hidden: document.getElementById('image-previews').classList.contains('hidden'),
+    }))).toEqual({ images: [29], previews: 0, errors: [], hidden: true });
   });
 
   test.each([390, 1440].flatMap(width => [
