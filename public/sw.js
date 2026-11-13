@@ -14,6 +14,7 @@ self.addEventListener('install', (event) => {
         '/state.js',
         '/themes.js',
         '/markdown.js',
+        '/markdown-lists.js',
         '/attachments.js',
         '/message-renderer.js',
         '/activity-group.js',

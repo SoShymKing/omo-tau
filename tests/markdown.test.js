@@ -127,4 +127,90 @@ describe('fenced code in the real markdown renderer', () => {
     // Then finalization uses the same code restoration as history rendering.
     expect(result).toEqual({ code: ['console.log(1);'], streaming: false });
   });
+
+  test.each(['\n', '\n\n', '\r\n\r\n'])('keeps numbered descriptions together with separator %j', async separator => {
+    const content = [
+      '1. **Title one**\n   Description one.',
+      '2. **Title two**\n   Description two.',
+      '3. **Title three**\n   Description three.',
+    ].join(separator) + '\n\nFinal paragraph.\n\n3. Later\n4. Last\n\nEnd.\n\n1. Fresh';
+    const result = await view.evaluate(`(() => {
+      const root = document.getElementById('messages');
+      root.innerHTML = renderMarkdown(${JSON.stringify(content)});
+      return {
+        lists: [...root.querySelectorAll(':scope > ol')].map(list => ({
+          start: list.start,
+          items: [...list.children].map(item => item.textContent),
+        })),
+        prose: [...root.querySelectorAll(':scope > p')].map(node => node.textContent),
+        titles: [...root.querySelectorAll('li > p > strong, li > strong')].map(node => node.textContent),
+      };
+    })()`);
+    expect(result).toEqual({
+      lists: [
+        { start: 1, items: ['Title oneDescription one.', 'Title twoDescription two.', 'Title threeDescription three.'] },
+        { start: 3, items: ['Later', 'Last'] },
+        { start: 1, items: ['Fresh'] },
+      ],
+      prose: ['Final paragraph.', 'End.'],
+      titles: ['Title one', 'Title two', 'Title three'],
+    });
+  });
+
+  test.each([['no indent', ''], ['spaces', '  '], ['tabs', '\t']])('restores standalone display math with %s', async (_name, indent) => {
+    const content = `${indent}$$\n${indent}x_1 = 2\n${indent}$$`;
+    const result = await view.evaluate(`(() => {
+      const root = document.getElementById('messages');
+      root.innerHTML = renderMarkdown(${JSON.stringify(content)});
+      return {
+        math: [...root.querySelectorAll(':scope > .math-display')].map(node => node.textContent),
+        text: root.textContent,
+        formatted: root.querySelectorAll('em').length,
+      };
+    })()`);
+    expect(result).toEqual({ math: ['$$x_1 = 2$$'], text: '$$x_1 = 2$$', formatted: 0 });
+  });
+
+  test('keeps child lists and protected blocks inside their numbered item', async () => {
+    const content = '1. Parent `a_b` $x_y$\n\n   Description.\n\n   3. Child\n   4. Next\n\n   - Bullet\n   - [x] Done\n\n   ```html\n   <b>$x_y$ **literal**</b>\n   ```\n\n   $$\n   x_y * z\n   $$\n\n   | Name | Value |\n   | --- | --- |\n   | **cell** | `a_b` |\n\n2. Sibling\n\nOutside.';
+    const result = await view.evaluate(`(() => {
+      const root = document.getElementById('messages');
+      root.innerHTML = renderMarkdown(${JSON.stringify(content)});
+      const item = root.querySelector('ol > li');
+      return {
+        siblings: root.querySelector('ol').children.length,
+        nested: [...item.querySelectorAll('ol > li, ul > li')].map(node => node.textContent.trim()),
+        start: item.querySelector('ol').start,
+        checked: item.querySelector('input').checked,
+        code: item.querySelector('.code-block-wrapper code').textContent,
+        math: item.querySelector('.math-display').textContent,
+        cells: [...item.querySelectorAll('td')].map(node => node.textContent),
+        inline: item.querySelector('p code').textContent,
+        outside: root.querySelector(':scope > p').textContent,
+      };
+    })()`);
+    expect(result).toEqual({
+      siblings: 2, nested: ['Child', 'Next', 'Bullet', 'Done'], start: 3, checked: true,
+      code: '<b>$x_y$ **literal**</b>', math: '$$x_y * z$$',
+      cells: ['cell', 'a_b'], inline: 'a_b', outside: 'Outside.',
+    });
+  });
+
+  test.each([false, true])('keeps list ownership in message history or finalization (streaming %j)', async streaming => {
+    const content = '1. First\n   Detail.\n\n2. Second\n   Detail.\n\nOutside.';
+    const result = await view.evaluate(`(async () => {
+      const { MessageRenderer } = await import('/message-renderer.js');
+      const root = document.getElementById('messages');
+      const renderer = new MessageRenderer(root, () => {});
+      const row = renderer.renderAssistantMessage({ content: ${JSON.stringify(content)} }, ${streaming}, true);
+      if (${streaming}) renderer.finalizeStreamingMessage(row);
+      return {
+        lists: row.querySelectorAll('ol').length,
+        items: [...row.querySelectorAll('ol > li')].map(node => node.textContent),
+        outside: row.querySelector('ol').nextElementSibling.textContent,
+        streaming: row.querySelector('.message-content').classList.contains('streaming'),
+      };
+    })()`);
+    expect(result).toEqual({ lists: 1, items: ['FirstDetail.', 'SecondDetail.'], outside: 'Outside.', streaming: false });
+  });
 });

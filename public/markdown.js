@@ -5,6 +5,8 @@
  * task lists, images, paragraphs.
  */
 
+import { renderList } from './markdown-lists.js';
+
 export function renderMarkdown(text) {
   if (!text) return '';
 
@@ -31,195 +33,148 @@ export function renderMarkdown(text) {
   text = text.replace(/^[ \t]*\$\$[ \t]*\n([\s\S]*?)\n[ \t]*\$\$[ \t]*$/gm, (fullMatch, math) => {
     const idx = displayMath.length;
     displayMath.push(math.trim());
-    return `%%DMATH_${idx}%%`;
+    return `${fullMatch.match(/^[ \t]*/)[0]}%%DMATH_${idx}%%`;
   });
 
   // Split into lines and process block-level elements
-  const lines = text.split('\n');
-  let html = '';
-  let inList = false;
-  let listType = '';
-  let inBlockquote = false;
-  let blockquoteLines = [];
+  function renderBlocks(lines) {
+    let html = '';
+    let inBlockquote = false;
+    let blockquoteLines = [];
 
-  function flushBlockquote() {
-    if (inBlockquote) {
-      html += '<blockquote>' + blockquoteLines.map(l => renderInline(l)).join('<br>') + '</blockquote>';
-      inBlockquote = false;
-      blockquoteLines = [];
-    }
-  }
-
-  function flushList() {
-    if (inList) { html += `</${listType}>`; inList = false; }
-  }
-
-  // Check if a line is a table separator (e.g. |---|---|)
-  function isTableSeparator(line) {
-    return /^\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/.test(line);
-  }
-
-  // Check if a line looks like a table row
-  function isTableRow(line) {
-    return line.trim().startsWith('|') && line.trim().endsWith('|');
-  }
-
-  // Parse alignment from separator row
-  function parseAlignments(line) {
-    return line.split('|').filter(c => c.trim()).map(cell => {
-      const trimmed = cell.trim();
-      if (trimmed.startsWith(':') && trimmed.endsWith(':')) return 'center';
-      if (trimmed.endsWith(':')) return 'right';
-      return 'left';
-    });
-  }
-
-  for (let i = 0; i < lines.length; i++) {
-    let line = lines[i];
-
-    // Display math placeholder
-    const dmathMatch = line.match(/^%%DMATH_(\d+)%%$/);
-    if (dmathMatch) {
-      flushList();
-      flushBlockquote();
-      const math = displayMath[parseInt(dmathMatch[1])];
-      html += `<div class="math math-display">$$${escapeHtml(math)}$$</div>`;
-      continue;
+    function flushBlockquote() {
+      if (inBlockquote) {
+        html += '<blockquote>' + blockquoteLines.map(l => renderInline(l)).join('<br>') + '</blockquote>';
+        inBlockquote = false;
+        blockquoteLines = [];
+      }
     }
 
-    // Table detection: look ahead for header + separator pattern
-    if (isTableRow(line) && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
-      flushList();
-      flushBlockquote();
+    // Check if a line is a table separator (e.g. |---|---|)
+    function isTableSeparator(line) {
+      return /^\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/.test(line);
+    }
 
-      const alignments = parseAlignments(lines[i + 1]);
+    // Check if a line looks like a table row
+    function isTableRow(line) {
+      return line.trim().startsWith('|') && line.trim().endsWith('|');
+    }
 
-      // Parse header
-      const headerCells = line.split('|').filter(c => c.trim() !== '' || line.trim() === '|');
-      // More robust: split between first and last pipe
-      const headerRow = line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|');
-
-      html += '<div class="table-wrapper"><table><thead><tr>';
-      headerRow.forEach((cell, idx) => {
-        const align = alignments[idx] || 'left';
-        html += `<th style="text-align:${align}">${renderInline(cell.trim())}</th>`;
+    // Parse alignment from separator row
+    function parseAlignments(line) {
+      return line.split('|').filter(c => c.trim()).map(cell => {
+        const trimmed = cell.trim();
+        if (trimmed.startsWith(':') && trimmed.endsWith(':')) return 'center';
+        if (trimmed.endsWith(':')) return 'right';
+        return 'left';
       });
-      html += '</tr></thead><tbody>';
+    }
 
-      // Skip separator
-      i += 2;
+    for (let i = 0; i < lines.length; i++) {
+      let line = lines[i];
 
-      // Parse body rows
-      while (i < lines.length && isTableRow(lines[i])) {
-        const rowCells = lines[i].trim().replace(/^\|/, '').replace(/\|$/, '').split('|');
-        html += '<tr>';
-        rowCells.forEach((cell, idx) => {
+      const list = renderList(lines, i, renderBlocks);
+      if (list) {
+        flushBlockquote();
+        html += list.html;
+        i = list.next - 1;
+        continue;
+      }
+
+      // Display math placeholder
+      const dmathMatch = line.match(/^[ \t]*%%DMATH_(\d+)%%$/);
+      if (dmathMatch) {
+        flushBlockquote();
+        const math = displayMath[parseInt(dmathMatch[1])];
+        html += `<div class="math math-display">$$${escapeHtml(math)}$$</div>`;
+        continue;
+      }
+
+      // Table detection: look ahead for header + separator pattern
+      if (isTableRow(line) && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+        flushBlockquote();
+
+        const alignments = parseAlignments(lines[i + 1]);
+
+        // Parse header
+        const headerCells = line.split('|').filter(c => c.trim() !== '' || line.trim() === '|');
+        // More robust: split between first and last pipe
+        const headerRow = line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|');
+
+        html += '<div class="table-wrapper"><table><thead><tr>';
+        headerRow.forEach((cell, idx) => {
           const align = alignments[idx] || 'left';
-          html += `<td style="text-align:${align}">${renderInline(cell.trim())}</td>`;
+          html += `<th style="text-align:${align}">${renderInline(cell.trim())}</th>`;
         });
-        html += '</tr>';
-        i++;
+        html += '</tr></thead><tbody>';
+
+        // Skip separator
+        i += 2;
+
+        // Parse body rows
+        while (i < lines.length && isTableRow(lines[i])) {
+          const rowCells = lines[i].trim().replace(/^\|/, '').replace(/\|$/, '').split('|');
+          html += '<tr>';
+          rowCells.forEach((cell, idx) => {
+            const align = alignments[idx] || 'left';
+            html += `<td style="text-align:${align}">${renderInline(cell.trim())}</td>`;
+          });
+          html += '</tr>';
+          i++;
+        }
+
+        html += '</tbody></table></div>';
+        i--; // back up since the for loop will increment
+        continue;
       }
 
-      html += '</tbody></table></div>';
-      i--; // back up since the for loop will increment
-      continue;
-    }
-
-    // Horizontal rule
-    if (/^(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
-      flushList();
-      flushBlockquote();
-      html += '<hr>';
-      continue;
-    }
-
-    // Headings
-    const headingMatch = line.match(/^(#{1,6})\s+(.+)$/);
-    if (headingMatch) {
-      flushList();
-      flushBlockquote();
-      const level = headingMatch[1].length;
-      html += `<h${level}>${renderInline(headingMatch[2])}</h${level}>`;
-      continue;
-    }
-
-    // Blockquote — handle `>` with or without trailing space, and empty `>` lines
-    if (/^>\s?/.test(line)) {
-      flushList();
-      if (!inBlockquote) { inBlockquote = true; blockquoteLines = []; }
-      const content = line.replace(/^>\s?/, '');
-      if (content === '') {
-        // Empty blockquote line acts as paragraph break within quote
-        blockquoteLines.push('');
-      } else {
-        blockquoteLines.push(content);
+      // Horizontal rule
+      if (/^(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+        flushBlockquote();
+        html += '<hr>';
+        continue;
       }
-      continue;
-    } else if (inBlockquote) {
-      flushBlockquote();
-    }
 
-    // Task list (must check before regular list)
-    const taskMatch = line.match(/^(\s*)[*\-+]\s+\[([ xX])\]\s+(.+)$/);
-    if (taskMatch) {
-      if (!inList || listType !== 'ul') {
-        flushList();
-        html += '<ul class="task-list">';
-        inList = true;
-        listType = 'ul';
+      // Headings
+      const headingMatch = line.match(/^(#{1,6})\s+(.+)$/);
+      if (headingMatch) {
+        flushBlockquote();
+        const level = headingMatch[1].length;
+        html += `<h${level}>${renderInline(headingMatch[2])}</h${level}>`;
+        continue;
       }
-      const checked = taskMatch[2] !== ' ';
-      html += `<li class="task-list-item"><input type="checkbox" disabled ${checked ? 'checked' : ''}> ${renderInline(taskMatch[3])}</li>`;
-      continue;
-    }
 
-    // Unordered list
-    const ulMatch = line.match(/^(\s*)[*\-+]\s+(.+)$/);
-    if (ulMatch) {
-      flushBlockquote();
-      if (!inList || listType !== 'ul') {
-        if (inList) html += `</${listType}>`;
-        html += '<ul>';
-        inList = true;
-        listType = 'ul';
+      // Blockquote — handle `>` with or without trailing space, and empty `>` lines
+      if (/^>\s?/.test(line)) {
+        if (!inBlockquote) { inBlockquote = true; blockquoteLines = []; }
+        const content = line.replace(/^>\s?/, '');
+        if (content === '') {
+          // Empty blockquote line acts as paragraph break within quote
+          blockquoteLines.push('');
+        } else {
+          blockquoteLines.push(content);
+        }
+        continue;
+      } else if (inBlockquote) {
+        flushBlockquote();
       }
-      html += `<li>${renderInline(ulMatch[2])}</li>`;
-      continue;
-    }
 
-    // Ordered list
-    const olMatch = line.match(/^(\s*)\d+\.\s+(.+)$/);
-    if (olMatch) {
-      flushBlockquote();
-      if (!inList || listType !== 'ol') {
-        if (inList) html += `</${listType}>`;
-        html += '<ol>';
-        inList = true;
-        listType = 'ol';
+      // Empty line
+      if (line.trim() === '') {
+        continue;
       }
-      html += `<li>${renderInline(olMatch[2])}</li>`;
-      continue;
+
+      // Regular paragraph
+      html += `<p>${renderInline(line)}</p>`;
     }
 
-    // Close list if we're out of list items
-    flushList();
-
-    // Empty line
-    if (line.trim() === '') {
-      continue;
-    }
-
-    // Regular paragraph
-    html += `<p>${renderInline(line)}</p>`;
+    // Close any open blocks
+    flushBlockquote();
+    return html;
   }
-
-  // Close any open blocks
-  flushList();
-  flushBlockquote();
 
   // Restore protected blocks after parsing their surrounding paragraph, quote or list.
-  return html
+  return renderBlocks(text.split('\n'))
     .replace(/<p>[ \t]*(\u0000CODEBLOCK\d+\u0000)[ \t]*<\/p>/g, '$1')
     .replace(/\u0000CODEBLOCK(\d+)\u0000/g, (_, idx) => codeBlocks[Number(idx)]);
 }
