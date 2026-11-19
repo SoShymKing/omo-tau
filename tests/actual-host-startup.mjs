@@ -41,7 +41,7 @@ Object.assign(env, {
   TAU_TEST_CONTROL: "\\\\.\\pipe\\tau-test-" + randomUUID(),
   TAU_TEST_BUN: process.env.TAU_TEST_BUN, TAU_TEST_RUN: run,
 });
-const alias = join(sandbox, "home/.omo/binary-runtime/5.1.62");
+const alias = join(sandbox, "home/.omo/binary-runtime", basename(dirname(exe)));
 let aliasCreated = false;
 const observed = new Set();
 let gateway, client, port, watchdog;
@@ -140,11 +140,11 @@ function register(info, pid, nonce) {
 try {
   const installed = realpathSync(exe);
   const directory = dirname(installed);
-  demand("driver is disabled and uses versioned installed OMO", process.env.TAU_DISABLED === "1" &&
-    basename(installed).toLowerCase() === "omo.exe" && basename(directory) === "5.1.62" &&
+  demand("driver is disabled and uses installed OMO", process.env.TAU_DISABLED === "1" &&
+    basename(installed).toLowerCase() === "omo.exe" &&
     basename(dirname(directory)) === "binary-runtime" && basename(dirname(dirname(directory))) === ".omo");
   const manifest = JSON.parse(readFileSync(join(directory, "package.json"), "utf8"));
-  demand("actual executable manifest is omo 5.1.62", manifest.name === "omo" && manifest.version === "5.1.62");
+  demand("actual executable manifest is omo", manifest.name === "omo");
   for (const dir of ["home/.omo/binary-runtime", "home/.omo/tau-instances", "config", "local", "cache", "data", "state", "tmp", "agent/sessions", "workspace"])
     mkdirSync(join(sandbox, dir), { recursive: true });
   symlinkSync(dirname(exe), alias, "junction");

@@ -1785,18 +1785,18 @@ describe("real Tau IPC recovery", () => {
 });
 
 describe("common launch compatibility", () => {
-  test.each(["win32", "linux", "darwin"] as const)("simulated %s launch gate rejects unknown compiled capability", async platform => {
+  test.each(["win32", "linux", "darwin"] as const)("simulated %s launch gate accepts runtime versions and rejects unsupported launches", async platform => {
     const original = Object.getOwnPropertyDescriptor(process, "platform");
     if (!original) throw new Error("Missing platform descriptor");
     const home = await mkdtemp(path.join(tmpdir(), "tau-common-launch-"));
-    const directory = path.join(home, ".omo/binary-runtime/5.1.62");
+    const directory = path.join(home, ".omo/binary-runtime/5.1.79");
     await mkdir(directory, { recursive: true });
     const image = path.join(directory, platform === "win32" ? "omo.exe" : "omo");
     const copy = path.join(home, path.basename(image));
     const manifest = path.join(directory, "package.json");
     await writeFile(image, "");
     await writeFile(copy, "");
-    await writeFile(manifest, JSON.stringify({ name: "omo", version: "5.1.62" }));
+    await writeFile(manifest, JSON.stringify({ name: "omo", version: "5.1.79" }));
     try {
       Object.defineProperty(process, "platform", { value: platform, configurable: true });
       expect(workerLaunchPolicy(image, ["--mode", "rpc"], { HOME: home }).mode).toBe("compiled");
@@ -1807,6 +1807,14 @@ describe("common launch compatibility", () => {
       expect(() => workerLaunchPolicy(copy, ["--mode", "rpc"], { HOME: home })).toThrow();
       Object.defineProperty(process, "platform", original);
       await writeFile(manifest, JSON.stringify({ name: "omo", version: "5.1.63" }));
+      Object.defineProperty(process, "platform", { value: platform, configurable: true });
+      expect(workerLaunchPolicy(image, ["--mode", "rpc"], { HOME: home }).mode).toBe("compiled");
+      Object.defineProperty(process, "platform", original);
+      await writeFile(manifest, JSON.stringify({ name: "omo" }));
+      Object.defineProperty(process, "platform", { value: platform, configurable: true });
+      expect(workerLaunchPolicy(image, ["--mode", "rpc"], { HOME: home }).mode).toBe("compiled");
+      Object.defineProperty(process, "platform", original);
+      await writeFile(manifest, JSON.stringify({ name: "other", version: "5.1.62" }));
       Object.defineProperty(process, "platform", { value: platform, configurable: true });
       expect(() => workerLaunchPolicy(image, ["--mode", "rpc"], { HOME: home })).toThrow();
     } finally {
@@ -1890,14 +1898,14 @@ describe.if(process.platform === "win32")("Windows worker ownership", () => {
 
   test("enables one hop only for canonical marker-free supported RPC launches", async () => {
     const home = await mkdtemp(path.join(tmpdir(), "tau-launch-policy-"));
-    const runtime = path.join(home, ".omo/binary-runtime/5.1.62");
+    const runtime = path.join(home, ".omo/binary-runtime/5.1.79");
     await mkdir(runtime, { recursive: true });
     const executable = path.join(runtime, "omo.exe");
     const copy = path.join(home, "omo.exe");
     const manifest = path.join(runtime, "package.json");
     await writeFile(executable, "");
     await writeFile(copy, "");
-    await writeFile(manifest, JSON.stringify({ name: "omo", version: "5.1.62" }));
+    await writeFile(manifest, JSON.stringify({ name: "omo", version: "5.1.79" }));
     const env = { HOME: home };
     try {
       expect(workerLaunchPolicy(executable, ["--mode", "rpc"], env).mode).toBe("compiled");
@@ -1912,6 +1920,8 @@ describe.if(process.platform === "win32")("Windows worker ownership", () => {
         [executable, ["--mode", "rpc"], { ...env, Omo_Provisioned_Handoff: "" }],
       ] as const) expect(() => workerLaunchPolicy(command, args, variables)).toThrow();
       await writeFile(manifest, JSON.stringify({ name: "omo", version: "5.1.63" }));
+      expect(workerLaunchPolicy(executable, ["--mode", "rpc"], env).mode).toBe("compiled");
+      await writeFile(manifest, JSON.stringify({ name: "other", version: "5.1.62" }));
       expect(() => workerLaunchPolicy(executable, ["--mode", "rpc"], env)).toThrow();
       const bun = process.env.TAU_TEST_BUN || Bun.which("bun");
       if (!bun) throw new Error("Standalone Bun is required");

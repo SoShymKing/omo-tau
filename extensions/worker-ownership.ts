@@ -43,7 +43,7 @@ export function workerLaunchPolicy(executable: string, args: readonly string[], 
   if (/^(?:bun|node)(?:\.exe)?$/i.test(basename(executable)) && scriptEntrypoint) return { mode: "direct" };
   const home = env.HOME || env.USERPROFILE || homedir();
   const leaf = process.platform === "win32" ? "omo.exe" : "omo";
-  const canonical = join(home, ".omo", "binary-runtime", "5.1.62", leaf);
+  const canonical = join(home, ".omo", "binary-runtime", basename(dirname(executable)), leaf);
   const modeIndex = args.indexOf("--mode");
   if (!["win32", "linux", "darwin"].includes(process.platform) ||
       (process.platform === "win32" ? basename(executable).toLowerCase() : basename(executable)) !== leaf || scriptEntrypoint ||
@@ -52,7 +52,6 @@ export function workerLaunchPolicy(executable: string, args: readonly string[], 
   }
   const manifest: unknown = JSON.parse(readFileSync(join(dirname(realpathSync(executable)), "package.json"), "utf8"));
   if (!manifest || typeof manifest !== "object" || !("name" in manifest) || manifest.name !== "omo" ||
-      !("version" in manifest) || manifest.version !== "5.1.62" ||
       Object.keys(env).some(key =>
         /^(?:SENPI_ENGINE_TRUST|SENPI_ENGINE_TRUST_HOP|SENPI_PRIVATE_FDS|OMO_PROVISIONED_HANDOFF)$/i.test(key) &&
         env[key] !== undefined)) {
