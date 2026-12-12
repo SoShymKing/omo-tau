@@ -24,7 +24,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { pipeline } from "node:stream/promises";
 import QRCode from "qrcode";
-import { HistoryWindow, HistoryCursorError, fileSource, readHistoryPage, resolveSnapshotHistory } from "./session-history";
+import { HistoryWindow, HistoryCursorError, checkHistoryPath, fileSource, readHistoryPage,
+  resolveSnapshotHistory } from "./session-history";
 import { NativeInput } from "./native-input";
 import { WorkerOwnership, workerLaunchPolicy } from "./worker-ownership";
 import { observeAgents } from "./agents-state";
@@ -187,7 +188,9 @@ type TauRuntime = {
   }>;
   local: {
     readonly epoch: string;
-    snapshot: () => Snapshot;
+    metadata: () => Pick<Snapshot, "cwd" | "sessionFile"> & { model: unknown; thinkingLevel: string };
+    register: (ready?: () => void) => void;
+    disconnect: () => void;
     execute: (reply: Reply, command: JsonObject) => Promise<void>;
     shutdown: () => void;
   } | null;
@@ -465,16 +468,31 @@ function sendAuthRequired(res: http.ServerResponse) {
   res.end(JSON.stringify({ error: "Unauthorized" }));
 }
 
-function readTodoState(ctx: ExtensionContext): unknown {
-  let entry = ctx.sessionManager.getLeafEntry();
-  while (entry) {
-    if (entry.type === "custom" && entry.customType === "senpi.todo-state") {
-      return entry.data ?? null;
+type SessionRead<T> = T | PromiseLike<T>;
+
+function pendingRead<T>(value: SessionRead<T>): value is PromiseLike<T> {
+  return value != null && typeof (value as PromiseLike<T>).then === "function";
+}
+
+function mapRead<T, U>(value: SessionRead<T>, use: (value: T) => SessionRead<U>): SessionRead<U> {
+  return pendingRead(value) ? Promise.resolve(value).then(use) : use(value);
+}
+
+function readTodoState(ctx: ExtensionContext, current: () => boolean): SessionRead<unknown> {
+  type Entry = Awaited<ReturnType<ExtensionContext["sessionManager"]["getEntry"]>>;
+  function walk(entry: Entry): SessionRead<unknown> {
+    while (entry && current()) {
+      if (entry.type === "custom" && entry.customType === "senpi.todo-state") {
+        return entry.data ?? null;
+      }
+      if (!entry.parentId) break;
+      const parent = ctx.sessionManager.getEntry(entry.parentId);
+      if (pendingRead(parent)) return Promise.resolve(parent).then(walk);
+      entry = parent;
     }
-    if (!entry.parentId) break;
-    entry = ctx.sessionManager.getEntry(entry.parentId);
+    return null;
   }
-  return null;
+  return mapRead(ctx.sessionManager.getLeafEntry(), walk);
 }
 
 export default function (pi: ExtensionAPI) {
@@ -485,8 +503,10 @@ export default function (pi: ExtensionAPI) {
   }
   const clients = runtime.clients;
   let latestCtx: ExtensionContext | null = null;
+  let startRevision = 0;
   const epoch = randomUUID();
   let seq = 0;
+  let publication: Promise<void> | undefined;
   let streamingMessage: unknown = null;
   let compactionActive: boolean | undefined;
   let hostCompactionActive: boolean | undefined;
@@ -536,37 +556,55 @@ export default function (pi: ExtensionAPI) {
     return "questions" in owner.ctx && hasQuestionControl(owner.ctx.questions) ? owner.ctx.questions : null;
   }
 
-  function questionState() {
+  function currentSession(ctx: ExtensionContext) {
+    const local = runtime.local;
+    const peer = runtime.peer;
+    const sessionId = ctx.sessionManager.getSessionId();
+    const file = ctx.sessionManager.getSessionFile() || "";
+    const current = () => local?.epoch === epoch && runtime.local === local && runtime.peer === peer && !runtime.stopped &&
+      latestCtx?.sessionManager.getSessionId() === sessionId &&
+      (latestCtx.sessionManager.getSessionFile() || "") === file;
+    return { sessionId, file, current, check() {
+      if (!current()) throw new ToolDetailsError("Session changed. Retry on the current session.", 409);
+    } };
+  }
+
+  function pendingQuestionState() {
     const control = questionControl();
     const pendingQuestions = control ? control.getPending() : [];
     for (const question of pendingQuestions) questionIds.add(question.requestId);
-    const continuationHeld = latestCtx !== null && "engineTurnsHeld" in latestCtx &&
-      typeof latestCtx.engineTurnsHeld === "function" && latestCtx.engineTurnsHeld() === true;
+    return { pendingQuestions, questionControl: { supported: control !== null } };
+  }
+
+  function lifecycleState(entries: readonly unknown[], sessionId: string) {
     let lifecycleWaiting = false;
     let continuationState: Snapshot["continuationState"] = null;
-    if (latestCtx) {
-      const sessionId = latestCtx.sessionManager.getSessionId();
-      const entries = latestCtx.sessionManager.getEntries();
-      for (let index = entries.length - 1; index >= 0; index--) {
-        const entry = entries[index];
-        if (!isObject(entry) || entry.type !== "custom" || entry.customType !== "session-lifecycle" ||
-            !isObject(entry.data) || entry.data.sessionId !== sessionId) continue;
-        const human = isObject(entry.data.waitingOn) ? entry.data.waitingOn.human : undefined;
-        const kinds = Array.isArray(human) ? human.map(reason => isObject(reason) ? reason.kind : null) : [];
-        const input = kinds.includes("question") || kinds.includes("approval");
-        const nonInput = kinds.length > 0 && kinds.every(kind =>
-          kind === "goal_blocked" || kind === "goal_paused" || kind === "interrupted_run" || kind === "stalled");
-        lifecycleWaiting = input || (entry.data.state === "waiting_human" && !nonInput);
-        if (entry.data.state === "waiting_human" || entry.data.state === "paused" || entry.data.state === "held") {
-          continuationState = kinds.includes("goal_blocked") ? "blocked" :
-            kinds.includes("interrupted_run") ? "interrupted" :
-            kinds.includes("stalled") ? "stalled" : kinds.includes("goal_paused") ? "paused" : null;
-        }
-        break;
+    for (let index = entries.length - 1; index >= 0; index--) {
+      const entry = entries[index];
+      if (!isObject(entry) || entry.type !== "custom" || entry.customType !== "session-lifecycle" ||
+          !isObject(entry.data) || entry.data.sessionId !== sessionId) continue;
+      const human = isObject(entry.data.waitingOn) ? entry.data.waitingOn.human : undefined;
+      const kinds = Array.isArray(human) ? human.map(reason => isObject(reason) ? reason.kind : null) : [];
+      const input = kinds.includes("question") || kinds.includes("approval");
+      const nonInput = kinds.length > 0 && kinds.every(kind =>
+        kind === "goal_blocked" || kind === "goal_paused" || kind === "interrupted_run" || kind === "stalled");
+      lifecycleWaiting = input || (entry.data.state === "waiting_human" && !nonInput);
+      if (entry.data.state === "waiting_human" || entry.data.state === "paused" || entry.data.state === "held") {
+        continuationState = kinds.includes("goal_blocked") ? "blocked" :
+          kinds.includes("interrupted_run") ? "interrupted" :
+          kinds.includes("stalled") ? "stalled" : kinds.includes("goal_paused") ? "paused" : null;
       }
+      break;
     }
-    return { pendingQuestions, questionControl: { supported: control !== null }, continuationHeld, continuationState,
-      waitingForInput: pendingQuestions.length > 0 || lifecycleWaiting };
+    return { lifecycleWaiting, continuationState };
+  }
+
+  function questionState(ctx: ExtensionContext, lifecycle: ReturnType<typeof lifecycleState>) {
+    const state = pendingQuestionState();
+    const continuationHeld = "engineTurnsHeld" in ctx &&
+      typeof ctx.engineTurnsHeld === "function" && ctx.engineTurnsHeld() === true;
+    return { ...state, continuationHeld, continuationState: lifecycle.continuationState,
+      waitingForInput: state.pendingQuestions.length > 0 || lifecycle.lifecycleWaiting };
   }
 
   const unsubscribeQuestionAsked = pi.events.on("ask-user:asked", (value: unknown) => {
@@ -578,7 +616,7 @@ export default function (pi: ExtensionAPI) {
         value.ctx.sessionManager.getSessionFile() !== owner.file ||
         !isObject(value.request) || typeof value.request.requestId !== "string") return;
     const requestId = value.request.requestId;
-    const question = questionState().pendingQuestions.find(item => item.requestId === requestId);
+    const question = pendingQuestionState().pendingQuestions.find(item => item.requestId === requestId);
     if (question && !openedQuestionIds.has(requestId)) {
       openedQuestionIds.add(requestId);
       broadcast({ type: "event", event: { type: "question_opened", question } });
@@ -587,7 +625,7 @@ export default function (pi: ExtensionAPI) {
   const unsubscribeQuestionClosed = pi.events.on("ask-user:closed", (value: unknown) => {
     if (!isObject(value) || typeof value.requestId !== "string" || typeof value.status !== "string" ||
         !questionIds.has(value.requestId) || !questionControl()) return;
-    if (questionState().pendingQuestions.some(item => item.requestId === value.requestId)) return;
+    if (pendingQuestionState().pendingQuestions.some(item => item.requestId === value.requestId)) return;
     questionIds.delete(value.requestId);
     openedQuestionIds.delete(value.requestId);
     broadcast({ type: "event", event: { type: "question_resolved", requestId: value.requestId, outcome: value.status } });
@@ -715,6 +753,7 @@ export default function (pi: ExtensionAPI) {
     const nativeInput = session.child && nativeInputs.get(session.child);
     const useNative = nativeInput && (command.type === "prompt" || command.type === "steer" ||
       command.type === "follow_up" || command.type === "get_state" || command.type === "set_auto_compaction");
+    const ownedCommand = { ...command, ownerEpoch: session.snapshot.epoch, ownerFile: session.sessionFile };
     const response = useNative
       ? nativeInput.send({
         ...command,
@@ -730,18 +769,23 @@ export default function (pi: ExtensionAPI) {
           reject(new Error("Session command timed out"));
         }, 30000));
         runtime.requests.set(requestId, { resolve, reject, timer, socket });
-        sendFrame(socket, { type: "command", requestId, command });
+        sendFrame(socket, { type: "command", requestId, command: ownedCommand });
       })
       : new Promise<JsonObject>((resolve, reject) => {
         const local = runtime.local;
         if (!local) { reject(new Error("Original session is being replaced")); return; }
-        local.execute(resolve, command).catch(reject);
+        local.execute(resolve, ownedCommand).catch(reject);
       });
-    return response.then(message => ({
-      ...message, sessionId: session.sessionId,
-      ...(useNative && command.type === "get_state" && message.success === true && isObject(message.data)
-        ? { data: { ...message.data, autoCompactionSupported: true } } : {}),
-    })).finally(() => {
+    return response.then(message => {
+      if (session.snapshot.epoch !== ownedCommand.ownerEpoch) {
+        throw new ToolDetailsError("Session changed. Retry on the current session.", 409);
+      }
+      return {
+        ...message, sessionId: session.sessionId,
+        ...(useNative && command.type === "get_state" && message.success === true && isObject(message.data)
+          ? { data: { ...message.data, autoCompactionSupported: true } } : {}),
+      };
+    }).finally(() => {
       if (operational) session.pending--;
       reevaluateIdle(session);
     });
@@ -836,13 +880,13 @@ export default function (pi: ExtensionAPI) {
     }) : null };
   }
 
-  function currentToolBody(toolCallId: string): JsonObject {
+  function currentToolBody(toolCallId: string, entries: readonly unknown[]): JsonObject {
     const state = toolExecutions.get(toolCallId);
     let args: unknown = state?.args;
     let output: unknown = state?.output;
     let isError = state?.isError === true;
     const messages = [
-      ...(latestCtx?.sessionManager.getEntries() ?? []).flatMap(entry =>
+      ...entries.flatMap(entry =>
         isObject(entry) && isObject(entry.message) ? [entry.message] : []),
       ...recentMessages, ...(isObject(streamingMessage) ? [streamingMessage] : []),
     ];
@@ -862,19 +906,58 @@ export default function (pi: ExtensionAPI) {
     return { args, output, isError, revision: toolRevisions.get(toolCallId) ?? 0 };
   }
 
-  function registerLocal() {
-    if (!runtime.local) return;
-    const snapshot = { ...runtime.local.snapshot(), entries: [], streamingMessage: null, toolExecutions: [] };
-    if (runtime.peer) {
-      sendFrame(runtime.peer, {
-        type: "register", token: runtime.discovery?.token,
-        pid: process.pid, nonce: process.env.TAU_WORKER_NONCE, snapshot,
-      });
-    } else if (runtime.server) {
-      const session = rememberSession(snapshot, process.pid, null);
-      runtime.localSessionId = session.sessionId;
-      updateInstanceSession(snapshot.sessionFile);
+  function inPublicationOrder<T>(work: () => SessionRead<T>): SessionRead<T> {
+    const result = publication ? publication.then(work) : work();
+    if (pendingRead(result)) {
+      const clear = () => { if (publication === tail) publication = undefined; };
+      const tail = Promise.resolve(result).then(clear, clear);
+      publication = tail;
     }
+    return result;
+  }
+
+  function publishInBackground(operation: string, work: () => SessionRead<void>) {
+    const failed = (error: unknown) => {
+      console.error(`[Mirror] ${operation}:`, error instanceof Error ? error.message : String(error));
+    };
+    try {
+      const result = inPublicationOrder(work);
+      if (pendingRead(result)) void Promise.resolve(result).catch(failed);
+    } catch (error: unknown) {
+      failed(error);
+    }
+  }
+
+  function registerLocal(ready?: () => void) {
+    const ctx = latestCtx;
+    const local = runtime.local;
+    if (!ctx || local?.epoch !== epoch) return;
+    const owner = currentSession(ctx);
+    const peer = runtime.peer;
+    const server = runtime.server;
+    const current = () => owner.current() && runtime.peer === peer && runtime.server === server &&
+      !(peer?.destroyed || peer?.connecting);
+    publishInBackground("Could not register session", () => {
+      if (!current()) return;
+      return mapRead(readLiveMetadata(ctx, owner), metadata => {
+        if (!current()) return;
+        const snapshot: Snapshot = {
+          type: "mirror_sync", ...local.metadata(), ...statusFor(ctx, metadata), epoch, seq,
+          entries: [], streamingMessage: null, toolExecutions: [],
+        };
+        if (peer) {
+          sendFrame(peer, {
+            type: "register", token: runtime.discovery?.token,
+            pid: process.pid, nonce: process.env.TAU_WORKER_NONCE, snapshot,
+          });
+        } else if (server) {
+          const session = rememberSession(snapshot, process.pid, null);
+          runtime.localSessionId = session.sessionId;
+          updateInstanceSession(snapshot.sessionFile);
+        }
+        ready?.();
+      });
+    });
   }
 
   function acceptPeer(socket: net.Socket) {
@@ -900,7 +983,7 @@ export default function (pi: ExtensionAPI) {
         }
         if (!session) throw new Error("Invalid local session registration");
         clearTimeout(authenticated);
-        sendFrame(socket, { type: "registered", sessionId: session.sessionId });
+        sendFrame(socket, { type: "registered", sessionId: session.sessionId, epoch: snapshot.epoch });
         if (nonce) {
           runtime.starting.get(nonce)?.resolve(session);
           runtime.starting.delete(nonce);
@@ -920,6 +1003,7 @@ export default function (pi: ExtensionAPI) {
           pending.resolve(frame.message);
         }
       } else if (frame.type === "publish" && isObject(frame.message)) {
+        if (frame.message.epoch !== session.snapshot.epoch) return;
         if (isObject(frame.status) && typeof frame.status.isStreaming === "boolean") {
           session.snapshot = { ...session.snapshot, ...frame.status, isStreaming: frame.status.isStreaming,
             epoch: typeof frame.message.epoch === "string" ? frame.message.epoch : session.snapshot.epoch,
@@ -964,13 +1048,14 @@ export default function (pi: ExtensionAPI) {
       clearTimeout(runtime.reconnectTimer);
       runtime.reconnectTimer = null;
     }
-    if (runtime.peer && !runtime.peer.destroyed) { registerLocal(); return; }
+    if (runtime.peer && !runtime.peer.destroyed) { runtime.local?.register(); return; }
     runtime.discovery = discovery;
     runtime.peer = runtime.scope.runInAsyncScope(() => net.createConnection(discovery.pipe));
     const socket = runtime.peer;
-    socket.on("connect", registerLocal);
+    socket.on("connect", () => { if (runtime.peer === socket) runtime.local?.register(); });
     receiveFrames(socket, frame => {
       if (frame.type === "registered" && typeof frame.sessionId === "string") {
+        if (runtime.peer !== socket || (typeof frame.epoch === "string" && runtime.local?.epoch !== frame.epoch)) return;
         runtime.localSessionId = frame.sessionId;
         console.log(`[Mirror] Session registered with Tau gateway (PID ${discovery.pid}); no new server started.`);
       } else if (frame.type === "command" && typeof frame.requestId === "string" && isObject(frame.command)) {
@@ -989,6 +1074,7 @@ export default function (pi: ExtensionAPI) {
       if (runtime.peer !== socket) return;
       runtime.peer = null;
       runtime.localSessionId = null;
+      runtime.local?.disconnect();
       if (runtime.stopped || !runtime.local) return;
       // A broken pipe is recoverable while this worker's original gateway lives.
       // Never elect a replacement gateway or duplicate the running conversation.
@@ -1024,7 +1110,7 @@ export default function (pi: ExtensionAPI) {
       }
     }
     for (const extension of extensions) args.push("--extension", extension);
-    const defaults = runtime.local?.snapshot();
+    const defaults = runtime.local?.metadata();
     if (!sessionFile && isObject(defaults?.model) &&
         typeof defaults.model.provider === "string" && typeof defaults.model.id === "string") {
       args.push("--provider", defaults.model.provider, "--model", defaults.model.id);
@@ -1144,18 +1230,64 @@ export default function (pi: ExtensionAPI) {
   // ═══════════════════════════════════════
   // Helper: broadcast to all clients
   // ═══════════════════════════════════════
-  function broadcast(data: JsonObject) {
-    if (runtime.local?.epoch !== epoch) return;
-    seq++;
-    const status = {
-      isStreaming: latestCtx ? !latestCtx.isIdle() : false,
-      isCompacting: isCompacting(latestCtx),
+  let liveMetadata: { sessionId: string; file: string; value: LiveMetadata } | undefined;
+  type LiveMetadata = { sessionName: Awaited<ReturnType<ExtensionAPI["getSessionName"]>>;
+    lifecycle: ReturnType<typeof lifecycleState> };
+
+  function readLiveMetadata(ctx: ExtensionContext, owner: ReturnType<typeof currentSession>, delta = false) {
+    // Disk-backed hosts must not reread the session body for every streamed token.
+    if (delta && liveMetadata?.sessionId === owner.sessionId && liveMetadata.file === owner.file) {
+      return liveMetadata.value;
+    }
+    const entries = ctx.sessionManager.getEntries();
+    return mapRead(entries, saved => {
+      owner.check();
+      return mapRead(pi.getSessionName(), sessionName => {
+        owner.check();
+        const value = { sessionName, lifecycle: lifecycleState(saved, owner.sessionId) };
+        if (pendingRead(entries)) liveMetadata = { sessionId: owner.sessionId, file: owner.file, value };
+        return value;
+      });
+    });
+  }
+
+  function statusFor(ctx: ExtensionContext, metadata: LiveMetadata) {
+    return {
+      isStreaming: !ctx.isIdle(),
+      isCompacting: isCompacting(ctx),
       streamStats,
-      sessionName: pi.getSessionName(),
-      hasPendingMessages: latestCtx?.hasPendingMessages() ?? false,
+      sessionName: metadata.sessionName,
+      hasPendingMessages: ctx.hasPendingMessages(),
       activeWakeSources: [...wakeSources.values()].some(count => count > 0),
-      ...questionState(),
+      ...questionState(ctx, metadata.lifecycle),
     };
+  }
+
+  function broadcast(event: JsonObject | (() => JsonObject), todo = false) {
+    const ctx = latestCtx;
+    if (!ctx || runtime.local?.epoch !== epoch) return;
+    const owner = currentSession(ctx);
+    const peer = runtime.peer;
+    const current = () => owner.current() && runtime.peer === peer && !(peer?.destroyed || peer?.connecting);
+    if (!current()) return;
+    publishInBackground("Could not publish session event", () => {
+      if (!current()) return;
+      const data = typeof event === "function" ? event() : event;
+      const delta = isObject(data.event) &&
+        (data.event.type === "message_update" || data.event.type === "tool_execution_update");
+      return mapRead(todo ? readTodoState(ctx, owner.current) : null, todoState => {
+        if (!current()) return;
+        return mapRead(readLiveMetadata(ctx, owner, delta), metadata => {
+          if (!current()) return;
+          const message = todo && isObject(data.event) ? { ...data, event: { ...data.event, todoState } } : data;
+          publish(owner.file, message, statusFor(ctx, metadata));
+        });
+      });
+    });
+  }
+
+  function publish(file: string, data: JsonObject, status: ReturnType<typeof statusFor>) {
+    seq++;
     const message = { ...data, epoch, seq };
     const projection = projectTools(message, liveSummary);
     if (!isObject(projection)) throw new ToolDetailsError("Invalid event projection", 400);
@@ -1166,9 +1298,8 @@ export default function (pi: ExtensionAPI) {
       });
       return;
     }
-    const file = latestCtx?.sessionManager.getSessionFile();
     const session = file ? runtime.sessions.get(fileKey(file)) : undefined;
-    if (!session) return;
+    if (!session || session.snapshot.epoch !== epoch) return;
     session.snapshot = { ...session.snapshot, ...status, epoch, seq };
     publishSession(session, message, projection);
     announceSession(session);
@@ -1396,6 +1527,11 @@ export default function (pi: ExtensionAPI) {
   for (const eventType of eventTypes) {
     pi.on(eventType as any, async (event: any, ctx: ExtensionContext) => {
       latestCtx = ctx;
+      broadcast(() => forwardEvent(eventType, event, ctx), eventType === "tool_execution_end" || eventType === "agent_end");
+    });
+  }
+
+  function forwardEvent(eventType: typeof eventTypes[number], event: any, ctx: ExtensionContext): JsonObject {
       if (eventType === "compaction_start" || eventType === "auto_compaction_start") {
         hostCompactionActive = true;
         compactionActive = true;
@@ -1452,16 +1588,13 @@ export default function (pi: ExtensionAPI) {
 
       // Forward event to all connected browser clients
       // Wrap in { type: "event", event: ... } to match the existing frontend protocol
-      broadcast({
+      return {
         type: "event",
         event: {
           type: eventType, ...event,
           streamStats,
-          ...(eventType === "tool_execution_end" || eventType === "agent_end"
-            ? { todoState: readTodoState(ctx) } : {}),
         },
-      });
-    });
+      };
   }
 
   pi.on("session_start", async (_event, ctx) => {
@@ -1489,8 +1622,10 @@ export default function (pi: ExtensionAPI) {
   // ═══════════════════════════════════════
   function buildStateSnapshot(
     ctx: ExtensionContext,
-    saved: readonly unknown[] = ctx.sessionManager.getEntries(),
-    captured?: unknown[],
+    saved: readonly unknown[],
+    todoState: unknown,
+    metadata: LiveMetadata,
+    captured: unknown[],
   ): Snapshot & { entries: unknown[]; history: { before: number | null } } {
     // Get session entries for message history
     const entries: unknown[] = [...saved];
@@ -1503,7 +1638,7 @@ export default function (pi: ExtensionAPI) {
       }
     }
     for (const message of recentMessages) entries.push({ type: "message", message });
-    captured?.push(...entries);
+    for (const entry of entries) captured.push(entry);
     const history = HistoryWindow.fromEntries(entries, false).page();
     const historyCalls = new Set<string>();
     const historyResults = new Set<string>();
@@ -1525,7 +1660,6 @@ export default function (pi: ExtensionAPI) {
     // Get model info
     const model = ctx.model;
     const thinkingLevel = pi.getThinkingLevel();
-    const sessionName = pi.getSessionName();
     const sessionFile = ctx.sessionManager.getSessionFile() || "";
 
     // Context usage
@@ -1536,25 +1670,19 @@ export default function (pi: ExtensionAPI) {
       epoch, seq,
       cwd: ctx.cwd,
       ...history,
-      todoState: readTodoState(ctx),
+      todoState,
       ...agents.snapshot(),
       model,
       thinkingLevel,
-      sessionName,
       sessionFile,
-      isStreaming: !ctx.isIdle(),
-      isCompacting: isCompacting(ctx),
-      streamStats,
+      ...statusFor(ctx, metadata),
       contextUsage,
       streamingMessage,
       // Keep live/uncommitted state and tools whose call or result was paged out.
       toolExecutions: [...toolExecutions].filter(([toolCallId, tool]) =>
         (tool.status !== "complete" && tool.status !== "error") ||
-        !historyCalls.has(toolCallId) || !historyResults.has(toolCallId)).map(([, tool]) => tool),
+        !historyCalls.has(toolCallId) || !historyResults.has(toolCallId)).map(([, tool]) => ({ ...tool })),
       pendingDialogs: [],
-      ...questionState(),
-      activeWakeSources: [...wakeSources.values()].some(count => count > 0),
-      hasPendingMessages: ctx.hasPendingMessages(),
       startedAt: new Date().toISOString(),
     };
   }
@@ -1606,6 +1734,10 @@ export default function (pi: ExtensionAPI) {
     };
 
     try {
+      if (command.ownerEpoch !== undefined && (command.ownerEpoch !== epoch ||
+          command.ownerFile !== (ctx?.sessionManager.getSessionFile() || ""))) {
+        throw new ToolDetailsError("Session changed. Retry on the current session.", 409);
+      }
       switch (command.type) {
         case "answer_question": {
           const input: JsonObject = command;
@@ -1709,6 +1841,10 @@ export default function (pi: ExtensionAPI) {
             sendTo(ws, error("get_state", "No context available"));
             break;
           }
+          const owner = currentSession(ctx);
+          const title = pi.getSessionName();
+          const sessionName = pendingRead(title) ? await title : title;
+          owner.check();
           const model = ctx.model;
           const compactionSettings = "getCompactionSettings" in ctx && typeof ctx.getCompactionSettings === "function"
             ? ctx.getCompactionSettings() : null;
@@ -1717,7 +1853,7 @@ export default function (pi: ExtensionAPI) {
             thinkingLevel: pi.getThinkingLevel(),
             isStreaming: !ctx.isIdle(),
             sessionFile: ctx.sessionManager.getSessionFile(),
-            sessionName: pi.getSessionName(),
+            sessionName,
             autoCompactionEnabled: isObject(compactionSettings) && typeof compactionSettings.enabled === "boolean"
               ? compactionSettings.enabled : null,
             autoCompactionSupported: false,
@@ -1731,7 +1867,10 @@ export default function (pi: ExtensionAPI) {
             sendTo(ws, error("get_messages", "No context available"));
             break;
           }
-          const entries = ctx.sessionManager.getEntries();
+          const owner = currentSession(ctx);
+          const read = ctx.sessionManager.getEntries();
+          const entries = pendingRead(read) ? await read : read;
+          owner.check();
           sendTo(ws, success("get_messages", { entries }));
           break;
         }
@@ -1818,8 +1957,11 @@ export default function (pi: ExtensionAPI) {
             sendTo(ws, error("get_session_stats", "No context available"));
             break;
           }
+          const owner = currentSession(ctx);
           const usage = ctx.getContextUsage();
-          const entries = ctx.sessionManager.getEntries();
+          const read = ctx.sessionManager.getEntries();
+          const entries = pendingRead(read) ? await read : read;
+          owner.check();
           let userMessages = 0, assistantMessages = 0, toolCalls = 0;
           for (const e of entries) {
             if (e.type === "message") {
@@ -1829,7 +1971,7 @@ export default function (pi: ExtensionAPI) {
             }
           }
           sendTo(ws, success("get_session_stats", {
-            sessionFile: ctx.sessionManager.getSessionFile(),
+            sessionFile: owner.file,
             userMessages,
             assistantMessages,
             toolCalls,
@@ -1845,7 +1987,8 @@ export default function (pi: ExtensionAPI) {
             sendTo(ws, error("set_session_name", "Name cannot be empty"));
             break;
           }
-          pi.setSessionName(name);
+          const renamed = pi.setSessionName(name);
+          if (pendingRead(renamed)) await renamed;
           sendTo(ws, success("set_session_name"));
           break;
         }
@@ -1954,27 +2097,58 @@ export default function (pi: ExtensionAPI) {
             break;
           }
           if (ctx) {
-            const file = await fs.promises.open(ctx.sessionManager.getSessionFile() || "", "r");
+            const owner = currentSession(ctx);
+            const file = await fs.promises.open(owner.file, "r");
             try {
-              // Persisted entries and their extent must be observed without yielding.
-              const saved = { source: fileSource(file), entries: [...ctx.sessionManager.getEntries()] };
-              const captured: unknown[] = [];
-              const snapshot = buildStateSnapshot(ctx, saved.entries, captured);
-              if (command.view === CONVERSATION_VIEW) {
-                const page = await conversationSnapshot({ file, filePath: snapshot.sessionFile, saved, captured,
-                  epoch, liveTools: new Map([...toolExecutions].map(([id, tool]) =>
-                    [id, { ...tool, revision: toolRevisions.get(id) ?? 0 }])), transientKey(entry, ordinal) {
+              const conversation = command.view === CONVERSATION_VIEW;
+              const capture = inPublicationOrder(() => {
+                owner.check();
+                return mapRead(readTodoState(ctx, owner.current), todoState => {
+                  owner.check();
+                  return mapRead(pi.getSessionName(), sessionName => {
+                    owner.check();
+                    // Keep the synchronous observation atomic. A disk-backed read
+                    // may yield; reject rather than mix entries with a moving extent.
+                    const source = fileSource(file);
+                    checkHistoryPath(owner.file, source);
+                    return mapRead(ctx.sessionManager.getEntries(), entries => {
+                      owner.check();
+                      if (fileSource(file).endByte !== source.endByte) {
+                        throw new HistoryCursorError("Saved history is changing. Retry preparing the session.", 409);
+                      }
+                      checkHistoryPath(owner.file, source);
+                      const saved = { source, entries: [...entries] };
+                      const captured: unknown[] = [];
+                      const metadata = { sessionName, lifecycle: lifecycleState(saved.entries, owner.sessionId) };
+                      const snapshot = buildStateSnapshot(ctx, saved.entries, todoState, metadata, captured);
+                      const tools = conversation ? liveSummaryPage() : null;
+                      const projectedStream = conversation ? projectTools(snapshot.streamingMessage, liveSummary) : null;
+                      const liveTools = new Map(conversation ? [...toolExecutions].map(([id, tool]) =>
+                        [id, { ...tool, revision: toolRevisions.get(id) ?? 0 }] as const) : []);
+                      return { saved, captured, snapshot, tools, projectedStream, liveTools };
+                    });
+                  });
+                });
+              });
+              const { saved, captured, snapshot, tools, projectedStream, liveTools } =
+                pendingRead(capture) ? await capture : capture;
+              if (tools) {
+                const page = await conversationSnapshot({ file, filePath: owner.file, saved, captured,
+                  epoch, liveTools, transientKey(entry, ordinal) {
                     const identity = isObject(entry) && isObject(entry.message) ? entry.message : entry;
                     if (!isObject(identity)) return `${epoch}:${ordinal}`;
                     let stable = transientOrdinals.get(identity);
                     if (stable === undefined) { stable = nextTransientOrdinal++; transientOrdinals.set(identity, stable); }
                     return `${epoch}:${stable}`;
                   } });
-                const tools = liveSummaryPage();
-                sendTo(ws, { ...snapshot, ...page, streamingMessage: projectTools(streamingMessage, liveSummary),
+                owner.check();
+                checkHistoryPath(owner.file, saved.source);
+                sendTo(ws, { ...snapshot, ...page, streamingMessage: projectedStream,
                   toolExecutions: tools.toolExecutions, toolHistory: { before: tools.before } });
               } else {
                 const history = await resolveSnapshotHistory(file, saved, snapshot.entries, snapshot.history.before);
+                owner.check();
+                checkHistoryPath(owner.file, saved.source);
                 sendTo(ws, { ...snapshot, history });
               }
             } finally {
@@ -1987,9 +2161,13 @@ export default function (pi: ExtensionAPI) {
         }
 
         case "tool_details_request": {
-          if (command.epoch !== epoch) throw new ToolDetailsError("Stale tool owner", 409);
+          if (!ctx || command.epoch !== epoch) throw new ToolDetailsError("Stale tool owner", 409);
+          const owner = currentSession(ctx);
           const input = parseDetailInput(command.input);
-          sendTo(ws, { type: "tool_details", payload: detailPayload(input, currentToolBody(input.toolCallId)) });
+          const read = ctx.sessionManager.getEntries();
+          const entries = pendingRead(read) ? await read : read;
+          owner.check();
+          sendTo(ws, { type: "tool_details", payload: detailPayload(input, currentToolBody(input.toolCallId, entries)) });
           break;
         }
 
@@ -2027,7 +2205,7 @@ export default function (pi: ExtensionAPI) {
       }
     } catch (e: unknown) {
       sendTo(ws, { ...error(command.type || "unknown", e instanceof Error ? e.message : String(e)),
-        ...(e instanceof ToolDetailsError ? { status: e.status } : {}) });
+        ...(e instanceof ToolDetailsError || e instanceof HistoryCursorError ? { status: e.status } : {}) });
     }
   }
 
@@ -2300,8 +2478,8 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
       const session = [...runtime.sessions.values()].find(value => value.sessionId === sessionId);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({
-        cwd: session?.cwd || runtime.local?.snapshot().cwd || process.cwd(),
-        sessionFile: session?.sessionFile || runtime.local?.snapshot().sessionFile,
+        cwd: session?.cwd || runtime.local?.metadata().cwd || process.cwd(),
+        sessionFile: session?.sessionFile || runtime.local?.metadata().sessionFile,
       }));
       return;
     }
@@ -2467,7 +2645,7 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
         const filesUrl = new URL(`http://localhost${req.url}`);
         const sessionId = filesUrl.searchParams.get("sessionId");
         const selected = [...runtime.sessions.values()].find(value => value.sessionId === sessionId);
-        const workspace = selected?.cwd || runtime.local?.snapshot().cwd || process.cwd();
+        const workspace = selected?.cwd || runtime.local?.metadata().cwd || process.cwd();
         const explicitPath = filesUrl.searchParams.get("path");
         const directoriesOnly = filesUrl.searchParams.get("directories") === "1";
         let prefix = "";
@@ -3325,9 +3503,9 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
       // Register this instance
       const sessionFile = ctx.sessionManager.getSessionFile() || "";
       registerInstance(port, sessionFile, ctx.cwd || process.cwd());
-      registerLocal();
-
-      ctx.ui.notify(`Tau mirror: ${mirrorUrl}${tailscaleUrl ? `  •  Tailscale: ${tailscaleUrl}` : ""}  •  /qr for QR code`, "info");
+      registerLocal(() => {
+        ctx.ui.notify(`Tau mirror: ${mirrorUrl}${tailscaleUrl ? `  •  Tailscale: ${tailscaleUrl}` : ""}  •  /qr for QR code`, "info");
+      });
     };
 
     tryListen(PORT);
@@ -3337,6 +3515,7 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
   // Auto-start on session begin
   // ═══════════════════════════════════════
   pi.on("session_start", async (_event, ctx) => {
+    const revision = ++startRevision;
     latestCtx = ctx;
 
     // Skip mirror startup in subagent child processes
@@ -3355,9 +3534,16 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
     if ("session" in pi && isObject(pi.session) && typeof pi.session.persistHeaderNow === "function") {
       await pi.session.persistHeaderNow();
     }
+    if (revision !== startRevision) return;
     runtime.local = {
       epoch,
-      snapshot: () => buildStateSnapshot(latestCtx ?? ctx),
+      metadata: () => {
+        const current = latestCtx ?? ctx;
+        return { cwd: current.cwd, sessionFile: current.sessionManager.getSessionFile() || "",
+          model: current.model, thinkingLevel: pi.getThinkingLevel() };
+      },
+      register: registerLocal,
+      disconnect: () => { publication = undefined; },
       execute: handleCommand,
       shutdown: () => (latestCtx ?? ctx).shutdown(),
     };
@@ -3371,6 +3557,7 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
   // Cleanup on shutdown
   // ═══════════════════════════════════════
   pi.on("session_shutdown", async (event) => {
+    startRevision++;
     if (compactionTimer) clearInterval(compactionTimer);
     compactionTimer = null;
     agents.shutdown();

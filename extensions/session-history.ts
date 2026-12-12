@@ -1,4 +1,4 @@
-import { fstatSync } from "node:fs";
+import { fstatSync, statSync, type Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { comparisonRecord } from "./session-record";
 
@@ -66,12 +66,28 @@ function decodeCursor(encoded: string): HistoryCursor {
   }
 }
 
-export function fileSource(file: FileHandle): HistorySource {
-  const stat = fstatSync(file.fd);
+function historySource(stat: Stats): HistorySource {
   return {
     fileId: `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`,
     endByte: stat.size,
   };
+}
+
+export function fileSource(file: FileHandle): HistorySource {
+  return historySource(fstatSync(file.fd));
+}
+
+export function checkHistoryPath(path: string, source: HistorySource) {
+  let current: HistorySource;
+  try {
+    current = historySource(statSync(path));
+  } catch (error: unknown) {
+    if (!(error && typeof error === "object" && "code" in error && error.code === "ENOENT")) throw error;
+    throw new HistoryCursorError("Session history changed. Reload the session.", 409);
+  }
+  if (current.fileId !== source.fileId || current.endByte < source.endByte) {
+    throw new HistoryCursorError("Session history changed. Reload the session.", 409);
+  }
 }
 
 // Decode complete records only: a multibyte UTF-8 character can span blocks.
