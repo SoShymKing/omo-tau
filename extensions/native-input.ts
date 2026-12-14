@@ -13,6 +13,7 @@ type Pending = {
 /** Sends human input over native RPC; extension sends deliberately suppress host titles. */
 export class NativeInput {
   private readonly pending = new Map<string, Pending>();
+  private personInputs?: Promise<boolean>;
 
   constructor(private readonly child: ChildProcess) {
     if (!child.stdout || !child.stdin) throw new Error("Native input requires RPC pipes");
@@ -66,7 +67,25 @@ export class NativeInput {
     this.pending.clear();
   }
 
-  send(command: Message): Promise<Message> {
+  private async declarePersonInputs(): Promise<boolean> {
+    const info = await this.write({ type: "get_protocol_info" });
+    if (!info.success || !isMessage(info.data) || !Array.isArray(info.data.capabilities) ||
+        !info.data.capabilities.includes("person_inputs")) return false;
+    const response = await this.write({ type: "set_client_info", width: 80, capabilities: ["person_inputs"] });
+    if (!response.success) throw new Error(String(response.error ?? "Could not register browser input"));
+    return true;
+  }
+
+  async send(command: Message): Promise<Message> {
+    const { origin, ...request } = command;
+    if (origin === "person" && (command.type === "prompt" || command.type === "steer" || command.type === "follow_up")) {
+      this.personInputs ??= this.declarePersonInputs();
+      if (await this.personInputs) request.origin = "person";
+    }
+    return this.write(request);
+  }
+
+  private write(command: Message): Promise<Message> {
     const input = this.child.stdin;
     if (!input?.writable) return Promise.reject(new Error("Native input is unavailable"));
     const id = randomUUID();

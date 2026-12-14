@@ -44,6 +44,20 @@ if (sessionArg === -1 && process.argv.includes('--session-dir')) {
 }
 let records = readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line));
 let header = records.shift();
+const asyncSessionReads = process.env.QA_ASYNC_SESSION_READS === '1';
+let armedSessionRead;
+let releaseSessionRead;
+function sessionRead(kind, value) {
+  if (!asyncSessionReads) return value;
+  if (armedSessionRead?.kind !== kind) return Promise.resolve(value);
+  const { id } = armedSessionRead;
+  armedSessionRead = undefined;
+  return new Promise((resolve, reject) => {
+    releaseSessionRead = outcome => outcome === 'reject'
+      ? reject(new Error('QA session read rejected')) : resolve(value);
+    console.log(`QA_SESSION_READ_HELD ${id}`);
+  });
+}
 const handlers = new Map();
 const eventHandlers = new Map();
 const rpcHandlers = new Map();
@@ -81,6 +95,7 @@ let continuationHeld = false;
 const pendingQuestions = [];
 let autoCompactionEnabled = false;
 let heldPrompt;
+let personInputs = false;
 let heldCompaction;
 let heldSnapshot;
 let snapshotPhase;
@@ -147,9 +162,9 @@ const ctx = {
   sessionManager: {
     getSessionFile: () => file,
     getSessionId: () => header.id,
-    getEntries: () => records,
-    getLeafEntry: () => records.at(-1),
-    getEntry: id => records.find(entry => entry.id === id),
+    getEntries: () => sessionRead('entries', asyncSessionReads ? [...records] : records),
+    getLeafEntry: () => sessionRead('leaf', records.at(-1)),
+    getEntry: id => sessionRead('entry', records.find(entry => entry.id === id)),
   },
   model: null,
   isIdle: () => idle,
@@ -198,7 +213,7 @@ const api = {
   },
   registerCommand() {},
   getThinkingLevel: () => 'off',
-  getSessionName: () => records.findLast(entry => entry.type === 'session_info')?.name,
+  getSessionName: () => sessionRead('title', records.findLast(entry => entry.type === 'session_info')?.name),
   setSessionName(name) {
     const entry = { type: 'session_info', name };
     records.push(entry);
@@ -232,6 +247,16 @@ extension(api);
 const input = createInterface({ input: process.stdin });
 input.on('line', async line => {
   const event = JSON.parse(line);
+  if (event.type === 'qa_arm_session_read') {
+    armedSessionRead = event;
+    console.log(`QA_SESSION_READ_ARMED ${event.id}`);
+    return;
+  }
+  if (event.type === 'qa_release_session_read') {
+    releaseSessionRead?.(event.outcome);
+    releaseSessionRead = undefined;
+    return;
+  }
   if (event.type === 'qa_host_state') {
     compacting = event.compacting;
     if (event.samples) compactionSample = { id: event.id, remaining: event.samples };
@@ -464,6 +489,17 @@ input.on('line', async line => {
     else pending.onComplete({ summary: 'qa-compacted-summary', tokensBefore: 900, firstKeptEntryId: 'kept' });
     return;
   }
+  if (event.type === 'get_protocol_info') {
+    console.log(JSON.stringify({ type: 'response', id: event.id, success: true,
+      data: { capabilities: ['person_inputs'] } }));
+    return;
+  }
+  if (event.type === 'set_client_info') {
+    const accepted = event.capabilities?.length === 1 && event.capabilities[0] === 'person_inputs';
+    personInputs = accepted;
+    console.log(JSON.stringify({ type: 'response', id: event.id, success: accepted }));
+    return;
+  }
   if (['prompt', 'steer', 'follow_up'].includes(event.type)) {
     if (event.message === 'compact-before-prompt') {
       heldPrompt = event;
@@ -492,8 +528,8 @@ input.on('line', async line => {
     }
     console.log(JSON.stringify({ type: 'response', command: event.type, id: event.id, success: true,
       data: { source: 'rpc', hasRoutingId: Object.hasOwn(event, 'sessionId'), message: event.message,
-        streamingBehavior: event.streamingBehavior } }));
-    if (event.type === 'prompt' && !api.getSessionName()) api.setSessionName('Native first request summary');
+        streamingBehavior: event.streamingBehavior, origin: personInputs ? event.origin : undefined } }));
+    if (event.type === 'prompt' && !await api.getSessionName()) api.setSessionName('Native first request summary');
     return;
   }
   if (event.type === 'qa_finish_compaction') {

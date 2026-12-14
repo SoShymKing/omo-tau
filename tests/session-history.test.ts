@@ -7,7 +7,7 @@ import { createInterface } from "node:readline";
 import { once } from "node:events";
 import {
   HistoryWindow, HistoryCursorError, HISTORY_PAGE_BYTES, HISTORY_PAGE_ENTRIES,
-  fileSource, readHistoryPage, resolveSnapshotHistory,
+  checkHistoryPath, fileSource, readHistoryPage, resolveSnapshotHistory,
 } from "../extensions/session-history";
 
 describe("history windows", () => {
@@ -296,6 +296,18 @@ describe("reverse file history", () => {
       .rejects.toMatchObject({ status: 409 });
   });
 
+  test("rejects binding a captured history source to another file with identical bytes", async () => {
+    const records = [record(0)];
+    const handle = await save(records);
+    const other = `${filename}.replacement`;
+    await writeFile(other, [{ type: "session", id: "reverse" }, ...records]
+      .map(entry => JSON.stringify(entry)).join("\n") + "\n");
+    const source = fileSource(handle);
+    expect((await stat(other)).size).toBe(source.endByte);
+    expect(() => checkHistoryPath(other, source)).toThrow(HistoryCursorError);
+    expect(() => checkHistoryPath(filename, source)).not.toThrow();
+  });
+
   test.each(["count", "bytes"])("pages saved history before a transient-only %s boundary", async boundary => {
     // Given a saved prefix and transient messages that exceed the snapshot budget.
     const saved = [record(0), record(1)];
@@ -331,7 +343,41 @@ describe("real Tau HTTP and IPC boundaries", () => {
   };
   const children: ChildProcess[] = [];
 
-  function launch(file: string, signal: RegExp) {
+  function rpc(sessionId: string, type: string, fields = {}) {
+    return fetch(`${base}/api/rpc`, { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId, type, ...fields }) }).then(response => response.json());
+  }
+
+  async function ownerOf(sessionFile: string) {
+    const { sessions } = await fetch(`${base}/api/instances`).then(response => response.json());
+    const owner = sessions.find((item: { sessionFile: string }) => item.sessionFile === sessionFile);
+    if (!owner) throw new Error("Missing session owner");
+    return owner as { sessionId: string; epoch: string };
+  }
+
+  function controlRead(host: ChildProcess, lines: ReturnType<typeof createInterface>) {
+    const send = (command: Record<string, unknown>) => host.stdin?.write(JSON.stringify(command) + "\n");
+    const signal = (expected: string) => new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        lines.off("line", receive);
+        reject(new Error(`Missing fixture signal: ${expected}`));
+      }, 10000);
+      const receive = (line: string) => {
+        if (line !== expected) return;
+        clearTimeout(timer);
+        lines.off("line", receive);
+        resolve();
+      };
+      lines.on("line", receive);
+    });
+    return { send, signal, async arm(kind: string, id: string) {
+      const armed = signal(`QA_SESSION_READ_ARMED ${id}`);
+      send({ type: "qa_arm_session_read", kind, id });
+      await armed;
+    }, release(outcome?: "reject") { send({ type: "qa_release_session_read", outcome }); } };
+  }
+
+  function launch(file: string, signal: RegExp, asyncReads = false) {
     const proc = spawn(process.execPath, [path.join(import.meta.dir, "fixtures/mirror-host.mjs"), file], {
       cwd: path.resolve(import.meta.dir, ".."),
       env: {
@@ -342,6 +388,7 @@ describe("real Tau HTTP and IPC boundaries", () => {
         TAU_STATIC_DIR: path.resolve(import.meta.dir, "../public"),
         PI_SUBAGENT_CHILD: "", TAU_GATEWAY_PIPE: "", TAU_GATEWAY_TOKEN: "",
         TAU_WORKER_NONCE: "", TAU_GATEWAY_PID: "",
+        QA_ASYNC_SESSION_READS: asyncReads ? "1" : "0",
       },
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -375,7 +422,7 @@ describe("real Tau HTTP and IPC boundaries", () => {
       entries.map(entry => JSON.stringify(entry)).join("\n"));
     await save("short", [header("short"), user, reply, {
       type: "custom", customType: "senpi.todo-state", id: "todo", parentId: null, data: todoState,
-    }]);
+    }, { type: "custom", customType: "unrelated", id: "leaf", parentId: "todo" }]);
     await save("empty", [header("empty")]);
     await save("unanswered", [header("unanswered"), user]);
     await save("assistant-only", [header("assistant-only"), reply]);
@@ -416,10 +463,10 @@ describe("real Tau HTTP and IPC boundaries", () => {
     largeFile = path.join(dir, "large.jsonl");
     toolsFile = path.join(dir, "tools.jsonl");
     titleFile = path.join(dir, "title-host.jsonl");
-    const ready = await launch(shortFile, /QA_READY/);
+    const ready = await launch(shortFile, /QA_READY/, true);
     base = `http://127.0.0.1:${ready.split(" ").pop()}`;
     await launch(largeFile, /Session registered with Tau gateway/);
-    await launch(titleFile, /Session registered with Tau gateway/);
+    await launch(titleFile, /Session registered with Tau gateway/, true);
     titleHost = children.at(-1);
     for (const boundary of ["count", "bytes", "mismatch"]) {
       await launch(path.join(dir, `transient-${boundary}.jsonl`), /Session registered with Tau gateway/);
@@ -440,9 +487,9 @@ describe("real Tau HTTP and IPC boundaries", () => {
     captureFile = path.join(dir, "capture.jsonl");
     await save("capture", [header("capture"), user,
       ...Array.from({ length: 120 }, (_, index) => ({ ...reply, id: `capture-${index}` }))]);
-    await launch(captureFile, /Session registered with Tau gateway/);
+    await launch(captureFile, /Session registered with Tau gateway/, true);
     captureHost = children.at(-1);
-    await launch(toolsFile, /Session registered with Tau gateway/);
+    await launch(toolsFile, /Session registered with Tau gateway/, true);
   }, 30000);
 
   afterAll(async () => {
@@ -568,7 +615,7 @@ describe("real Tau HTTP and IPC boundaries", () => {
     // Given an unselected browser connection to the gateway.
     const ws = new WebSocket(base.replace("http", "ws") + "/ws");
     try {
-      const update = new Promise<unknown>((resolve, reject) => {
+        const update = new Promise<{ file: string; name: string; sessionId: string }>((resolve, reject) => {
         const timeout = setTimeout(() => reject(new Error("Missing session title status")), 3000);
         ws.addEventListener("message", event => {
           const message = JSON.parse(String(event.data));
@@ -579,12 +626,16 @@ describe("real Tau HTTP and IPC boundaries", () => {
           }
           if (message.type === "session_status" && message.sessionName === "Host summary title") {
             clearTimeout(timeout);
-            resolve({ file: message.sessionFile, name: message.sessionName });
+            resolve({ file: message.sessionFile, name: message.sessionName, sessionId: message.sessionId });
           }
         });
       });
       // When the host persists and announces its summary, then all clients see it.
-      expect(await update).toEqual({ file: titleFile, name: "Host summary title" });
+      const status = await update;
+      expect(status).toMatchObject({ file: titleFile, name: "Host summary title" });
+      expect(await rpc(status.sessionId, "get_state")).toMatchObject({
+        success: true, data: { sessionName: "Host summary title", sessionFile: titleFile },
+      });
     } finally {
       ws.close();
     }
@@ -638,12 +689,72 @@ describe("real Tau HTTP and IPC boundaries", () => {
         ws.addEventListener("error", () => reject(new Error("WebSocket failed")), { once: true });
       });
       // Then all three features retain their machine-consumed snapshot fields.
-      expect(snapshot.entries.length).toBe(3);
+      expect(snapshot.entries.length).toBe(4);
       expect(snapshot.history.before).toBeNull();
       expect(snapshot.todoState).toEqual(todoState);
       expect(snapshot.pendingQuestions).toEqual([]);
       expect(snapshot.questionControl.supported).toBe(false);
     } finally {
+      ws.close();
+    }
+  });
+
+  test("async gateway reads serve messages and stats; todo and continuation updates stay ordered", async () => {
+    const { sessionId } = await ownerOf(shortFile);
+    const host = children[0];
+    if (!host.stdout) throw new Error("Missing gateway output");
+    const lines = createInterface({ input: host.stdout });
+    const reads = controlRead(host, lines);
+    const ws = new WebSocket(base.replace("http", "ws") + "/ws");
+    const updates: Record<string, any>[] = [];
+    ws.addEventListener("message", event => updates.push(JSON.parse(String(event.data))));
+    const when = (match: (message: Record<string, any>) => boolean) => new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        ws.removeEventListener("message", receive);
+        reject(new Error("Missing async gateway update"));
+      }, 10000);
+      const receive = (event: MessageEvent) => {
+        if (!match(JSON.parse(String(event.data)))) return;
+        clearTimeout(timeout);
+        ws.removeEventListener("message", receive);
+        resolve();
+      };
+      ws.addEventListener("message", receive);
+    });
+    try {
+      const connected = when(message => message.type === "state");
+      expect(await rpc(sessionId, "get_messages")).toMatchObject({
+        success: true, data: { entries: expect.arrayContaining([expect.objectContaining({ id: "todo" })]) },
+      });
+      expect(await rpc(sessionId, "get_session_stats")).toMatchObject({
+        success: true, data: { sessionFile: shortFile, userMessages: 1, assistantMessages: 1, totalMessages: 4 },
+      });
+      await connected;
+      const selected = when(message => message.id === "async-order");
+      ws.send(JSON.stringify({ type: "select_session", id: "async-order", sessionFile: shortFile }));
+      await selected;
+
+      await reads.arm("entry", "todo-parent");
+      const held = reads.signal("QA_SESSION_READ_HELD todo-parent");
+      reads.send({ type: "qa_events", id: "async-events", events: [
+        { type: "agent_end" },
+        { type: "model_select", lifecycle: { state: "paused", waitingOn: { human: [{ kind: "goal_paused" }] } } },
+      ] });
+      await held;
+      const last = when(message => message.event?.type === "model_select");
+      const paused = when(message => message.type === "session_status" && message.continuationState === "paused");
+      reads.release();
+      await Promise.all([last, paused]);
+      const events = updates.filter(message => message.type === "event");
+      expect(events.map(message => message.event.type)).toEqual(["agent_end", "model_select"]);
+      expect(events[0].event.todoState).toEqual(todoState);
+      expect(events[0].seq).toBeLessThan(events[1].seq);
+      expect(updates).toContainEqual(expect.objectContaining({
+        type: "session_status", sessionId, continuationState: "paused", waitingForInput: false,
+      }));
+    } finally {
+      reads.release();
+      lines.close();
       ws.close();
     }
   });
@@ -833,6 +944,7 @@ describe("real Tau HTTP and IPC boundaries", () => {
     const instances = await fetch(`${base}/api/instances`).then(response => response.json());
     const owner = instances.sessions.find((session: { sessionFile: string }) => session.sessionFile === captureFile);
     if (!owner) throw new Error("Missing capture owner");
+    const initialName = (await rpc(owner.sessionId, "get_state")).data.sessionName;
     const before = (await stat(captureFile)).size;
     try {
       const armed = signal(`QA_SNAPSHOT_ARMED capture-${phase}`);
@@ -856,11 +968,80 @@ describe("real Tau HTTP and IPC boundaries", () => {
       expect(response.status).toBe(200);
       expect(snapshot.type, snapshot.error).toBe("mirror_sync");
       expect(snapshot.history.source.endByte).toBe(phase === "open" ? after : before);
+      expect(snapshot.sessionName).toBe(phase === "open" ? `capture-${phase}` : initialName);
       expect(snapshot.history.offsets).toHaveLength(HISTORY_PAGE_ENTRIES);
       expect(snapshot.history.offsets.every((offset: unknown) => typeof offset === "number")).toBe(true);
       expect(snapshot.conversation.sets[0].instruction.entry).toMatchObject({ message: { role: "user", content: "question" } });
       if (phase === "read") expect(snapshot.entries).not.toContainEqual({ type: "session_info", name: "capture-read" });
     } finally {
+      lines.close();
+    }
+  });
+
+  test("rejects a changing extent during an async body read and permits retry", async () => {
+    const host = captureHost;
+    if (!host?.stdout) throw new Error("Missing capture fixture");
+    const lines = createInterface({ input: host.stdout });
+    const reads = controlRead(host, lines);
+    const { sessionId } = await ownerOf(captureFile);
+    try {
+      await reads.arm("entries", "extent");
+      const held = reads.signal("QA_SESSION_READ_HELD extent");
+      const pending = rpc(sessionId, "mirror_sync_request", { view: "conversation-v1" });
+      await held;
+      const appended = reads.signal("QA_EVENTS_DONE extent");
+      reads.send({ type: "qa_events", id: "extent", events: [{ type: "qa_set_session_name", name: "New extent" }] });
+      await appended;
+      reads.release();
+      expect(await pending).toMatchObject({
+        success: false, status: 409, error: "Saved history is changing. Retry preparing the session.",
+      });
+      const retry = await rpc(sessionId, "mirror_sync_request", { view: "conversation-v1" });
+      expect(retry).toMatchObject({ type: "mirror_sync", sessionName: "New extent" });
+      expect(retry.history.source.endByte).toBe((await stat(captureFile)).size);
+
+      await reads.arm("entries", "rejected");
+      const rejecting = reads.signal("QA_SESSION_READ_HELD rejected");
+      const messages = rpc(sessionId, "get_messages");
+      await rejecting;
+      reads.release("reject");
+      expect(await messages).toMatchObject({ success: false, error: "QA session read rejected" });
+      expect(await rpc(sessionId, "get_messages")).toMatchObject({ success: true });
+    } finally {
+      reads.release();
+      lines.close();
+    }
+  });
+
+  test("does not return an old snapshot after its async peer is replaced", async () => {
+    const host = captureHost;
+    if (!host?.stdout) throw new Error("Missing capture fixture");
+    const lines = createInterface({ input: host.stdout });
+    const reads = controlRead(host, lines);
+    const old = await ownerOf(captureFile);
+    const replacement = path.join(path.dirname(captureFile), "async-replacement.jsonl");
+    const fresh = { type: "message", id: "fresh", message: { role: "user", content: "replacement" } };
+    await writeFile(replacement, [{ type: "session", id: "async-replacement", cwd: process.cwd() }, fresh]
+      .map(entry => JSON.stringify(entry)).join("\n"));
+    try {
+      await reads.arm("entries", "old-owner");
+      const held = reads.signal("QA_SESSION_READ_HELD old-owner");
+      const pending = rpc(old.sessionId, "mirror_sync_request", { view: "conversation-v1" });
+      await held;
+      const registered = reads.signal(`[Mirror] Session registered with Tau gateway (PID ${children[0].pid}); no new server started.`);
+      reads.send({ type: "qa_replace_session", id: "async-owner", sessionFile: replacement });
+      await registered;
+      reads.release();
+      expect(await pending).toMatchObject({
+        success: false, status: 409, error: "Session changed. Retry on the current session.",
+      });
+      const current = await ownerOf(replacement);
+      expect(current.epoch).not.toBe(old.epoch);
+      expect(await rpc(current.sessionId, "get_messages")).toMatchObject({
+        success: true, data: { entries: [fresh] },
+      });
+    } finally {
+      reads.release();
       lines.close();
     }
   });
