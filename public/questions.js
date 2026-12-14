@@ -83,7 +83,7 @@ export class QuestionPanel {
       // Release its view ownership before that callback can render again.
       for (const form of previous) form.node.remove();
     }
-    this.container.hidden = !sessionFile || (supported && requests.length === 0);
+    this.container.hidden = !sessionFile || !supported || requests.length === 0;
     this.summary.textContent = requests.length
       ? `${requests.length} pending question${requests.length === 1 ? '' : 's'}`
       : 'Questions unavailable';

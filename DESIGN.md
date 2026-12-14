@@ -202,10 +202,11 @@ Each request is a native form with fieldsets and legends, native labelled radios
 or checkboxes, descriptive text, optional per-question text and a request comment.
 Text controls inherit system typography (16px on narrow screens to avoid zoom).
 Actions use the neutral dialog-button treatment and 44px targets. All controls
-have visible keyboard focus. Pending, submitting, refused, offline and
-unsupported states have visible status text; accepted acknowledgements close
+have visible keyboard focus. Pending, submitting, refused and offline
+states have visible status text; accepted acknowledgements close
 their own request. Errors are
-announced. Unsupported question control does not disable ordinary chat.
+announced. Unsupported question control hides the panel and does not disable
+ordinary chat.
 
 Do not move focus on arrival or state updates. Keep existing field nodes while
 editing, preserve session-owned drafts on failures/navigation/disconnect, and
