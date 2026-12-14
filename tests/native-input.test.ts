@@ -38,6 +38,12 @@ test("native responses retain browser correlation without forwarding Tau routing
   );
 });
 
+test("older workers receive the original prompt without unsupported origin metadata", async () => {
+  const input = launch();
+  const result = await input.send({ type: "prompt", message: "ulw check", origin: "person" });
+  expect(result.data).toEqual({ type: "prompt", message: "ulw check", id: expect.any(String) });
+});
+
 test("native admission failures remain visible to the browser", async () => {
   // Given a real RPC child that refuses this command.
   const input = launch();

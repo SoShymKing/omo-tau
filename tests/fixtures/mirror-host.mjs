@@ -95,6 +95,7 @@ let continuationHeld = false;
 const pendingQuestions = [];
 let autoCompactionEnabled = false;
 let heldPrompt;
+let personInputs = false;
 let heldCompaction;
 let heldSnapshot;
 let snapshotPhase;
@@ -488,6 +489,17 @@ input.on('line', async line => {
     else pending.onComplete({ summary: 'qa-compacted-summary', tokensBefore: 900, firstKeptEntryId: 'kept' });
     return;
   }
+  if (event.type === 'get_protocol_info') {
+    console.log(JSON.stringify({ type: 'response', id: event.id, success: true,
+      data: { capabilities: ['person_inputs'] } }));
+    return;
+  }
+  if (event.type === 'set_client_info') {
+    const accepted = event.capabilities?.length === 1 && event.capabilities[0] === 'person_inputs';
+    personInputs = accepted;
+    console.log(JSON.stringify({ type: 'response', id: event.id, success: accepted }));
+    return;
+  }
   if (['prompt', 'steer', 'follow_up'].includes(event.type)) {
     if (event.message === 'compact-before-prompt') {
       heldPrompt = event;
@@ -516,7 +528,7 @@ input.on('line', async line => {
     }
     console.log(JSON.stringify({ type: 'response', command: event.type, id: event.id, success: true,
       data: { source: 'rpc', hasRoutingId: Object.hasOwn(event, 'sessionId'), message: event.message,
-        streamingBehavior: event.streamingBehavior } }));
+        streamingBehavior: event.streamingBehavior, origin: personInputs ? event.origin : undefined } }));
     if (event.type === 'prompt' && !await api.getSessionName()) api.setSessionName('Native first request summary');
     return;
   }

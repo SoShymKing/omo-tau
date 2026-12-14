@@ -300,6 +300,7 @@ test('reconciles a committed prompt by identity without hiding equal text from a
   expect((await visible()).messages).toEqual(['same-input', 'same-input']);
   const command = prompts()[0];
   expect(command.clientMessageId).toBeString();
+  expect(command.origin).toBe('person');
 
   // When the host commits this exact browser input and publishes the matching user event.
   entries.push({ type: 'message', id: 'committed', message: {

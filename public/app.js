@@ -1473,7 +1473,7 @@ function sendMessage() {
   messageInput.style.height = 'auto';
 
   const cmd = {
-    type: 'prompt', id: wsClient.nextRequestId(), sessionId: session.sessionId,
+    type: 'prompt', origin: 'person', id: wsClient.nextRequestId(), sessionId: session.sessionId,
     clientMessageId: Array.from(crypto.getRandomValues(new Uint32Array(4)), value => value.toString(16)).join('-'),
     message: message || '(see attached image)',
   };

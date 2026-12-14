@@ -2726,6 +2726,8 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
         try {
           const command: unknown = JSON.parse(body);
           if (!isObject(command) || typeof command.type !== "string") throw new Error("Invalid session command");
+          // Only the browser composer sends person input over its WebSocket.
+          delete command.origin;
           const response = await routeCommand(command);
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify(response));
@@ -3384,6 +3386,13 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
           } else if (command.type === "select_session") {
             void selectClient(ws, command);
           } else {
+            // Tabs opened before person_inputs keep the original composer envelope
+            // across reconnects, including queued submissions to background sessions.
+            if (command.type === "prompt" && command.origin === undefined &&
+                typeof command.clientMessageId === "string" &&
+                /^[0-9a-f]{1,8}(?:-[0-9a-f]{1,8}){3}$/.test(command.clientMessageId)) {
+              command.origin = "person";
+            }
             void routeCommand(command).then(message => sendTo(ws, message)).catch(error => sendTo(ws, {
               type: "response", command: command.type, id: command.id, sessionId: command.sessionId,
               success: false, error: error instanceof Error ? error.message : String(error),

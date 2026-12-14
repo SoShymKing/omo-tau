@@ -1143,12 +1143,19 @@ describe("real Tau IPC recovery", () => {
     const title = next(message => message.type === "session_status" &&
       message.sessionId === snapshot.sessionId && message.sessionName === "Native first request summary");
     // When the browser submits a human request.
-    expect(client?.send({ type: "prompt", id: "native-prompt", message: "Review the browser title generation path" })).toBe(true);
+    expect(client?.send({ type: "prompt", id: "native-prompt", message: "Review the browser title generation path",
+      origin: "person" })).toBe(true);
     // Then the actual child's RPC pipe, not extension sendUserMessage, admits it.
     expect((await response).data).toEqual({
       source: "rpc", hasRoutingId: false, message: "Review the browser title generation path", streamingBehavior: "steer",
+      origin: "person",
     });
     expect((await title).sessionFile).toBe(sessionFile);
+    const automatic = await fetch(`${base}/api/rpc`, { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ type: "follow_up", sessionId: snapshot.sessionId, message: "automatic", origin: "person" }),
+    }).then(reply => reply.json());
+    expect(automatic.data.message).toBe("automatic");
+    expect(automatic.data.origin).toBeUndefined();
     const persisted = await fetch(`${base}/api/sessions`).then(response => response.json());
     expect(persisted.projects.flatMap((project: { sessions: { filePath: string; name: string }[] }) => project.sessions)
       .find((session: { filePath: string }) => session.filePath === sessionFile)?.name).toBe("Native first request summary");
@@ -1167,14 +1174,14 @@ describe("real Tau IPC recovery", () => {
     // When the old worker's queue sends an input with its own routing identity.
     expect(client?.send({
       type: "prompt", id: "background-input", sessionId: snapshot.sessionId,
-      message: "queued-for-background-worker",
+      message: "ulw 되는지 확인해", clientMessageId: "a1bcdef0-241228a-1-ff15",
     }, { background: true })).toBe(true);
     await selected;
 
     // Then the real worker's native pipe admits it, not the newly selected terminal.
     expect(await response).toMatchObject({
       success: true, sessionId: snapshot.sessionId,
-      data: { source: "rpc", message: "queued-for-background-worker" },
+      data: { source: "rpc", message: "ulw 되는지 확인해", origin: "person" },
     });
   }, 20000);
 
