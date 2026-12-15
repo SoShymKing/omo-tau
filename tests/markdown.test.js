@@ -34,6 +34,34 @@ describe('fenced code in the real markdown renderer', () => {
   });
 
   const fence = '```js\nconsole.log(1);\n```';
+
+  test('message copy preserves raw Markdown for user, history and finalized streaming messages', async () => {
+    const user = '> **질문** [링크](https://example.org)\n\n`a_b`  ';
+    const heading = '# 답변 &amp; $x_1$\n';
+    const streamed = '1. **첫째**\r\n\r\n2. 둘째\n\n' + fence + '\n';
+    const copied = await view.evaluate(`(async () => {
+      const { MessageRenderer } = await import('/message-renderer.js');
+      const root = document.getElementById('messages');
+      const renderer = new MessageRenderer(root, () => {});
+      const writes = [];
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true, value: { writeText: async text => writes.push(text) },
+      });
+      renderer.renderUserMessage({ content: ${JSON.stringify(user)} });
+      renderer.renderAssistantMessage({ content: [
+        { type: 'text', text: ${JSON.stringify(heading)} },
+        { type: 'file', name: 'attachment.txt' },
+        { type: 'text', text: ${JSON.stringify(fence)} },
+      ] }, false, true);
+      const row = renderer.renderAssistantMessage({ content: 'partial' }, true);
+      renderer.updateStreamingMessage(row, ${JSON.stringify(streamed)});
+      renderer.finalizeStreamingMessage(row);
+      for (const button of root.querySelectorAll('.message-copy-btn')) button.click();
+      return writes;
+    })()`);
+    expect(copied).toEqual([user, heading + '\n' + fence, streamed]);
+  });
+
   const cases = [
     ['standalone', fence, 'DIV'],
     ['leading spaces', '  ' + fence, 'DIV'],

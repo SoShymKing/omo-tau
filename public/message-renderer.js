@@ -68,7 +68,7 @@ export class MessageRenderer {
     `;
     const content = div.querySelector('.message-content');
     appendAttachments(content, [...(message.images || []), ...(message.attachments || [])], this.getSessionId());
-    this._setupCopyBtn(div);
+    this._setupCopyBtn(div, message.content);
     this.container.appendChild(div);
     this._renderMath(div);
     if (!isHistory) this.scrollToBottom();
@@ -84,16 +84,16 @@ export class MessageRenderer {
     div.dataset.messageId = message.id || 'streaming';
     if (message.entryId) div.dataset.entryId = message.entryId;
 
-    let contentHtml = '';
+    const textParts = [];
     const thinkingParts = [];
     let usageHtml = '';
 
     if (typeof message.content === 'string') {
-      contentHtml = isStreaming ? this.escapeHtml(message.content) : renderMarkdown(message.content);
+      textParts.push(message.content);
     } else if (Array.isArray(message.content)) {
       for (const block of message.content) {
         if (block.type === 'text') {
-          contentHtml += isStreaming ? this.escapeHtml(block.text) : renderMarkdown(block.text);
+          textParts.push(block.text);
         } else if (block.type === 'thinking') {
           thinkingParts.push(block.thinking);
         }
@@ -108,6 +108,8 @@ export class MessageRenderer {
       }
     }
 
+    const rawText = textParts.join('\n');
+    const contentHtml = isStreaming ? '' : textParts.map(renderMarkdown).join('');
     const streamingClass = isStreaming ? ' streaming' : '';
 
     div.innerHTML = `
@@ -116,15 +118,14 @@ export class MessageRenderer {
       ${!isStreaming ? '<button class="message-copy-btn" aria-label="Copy message"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>' : ''}
     `;
 
-    if (!isStreaming) {
-      const content = div.querySelector('.message-content');
+    const content = div.querySelector('.message-content');
+    if (isStreaming) {
+      content.textContent = rawText;
+    } else {
       appendAttachments(content, Array.isArray(message.content) ? message.content : [], this.getSessionId());
-      this._setupCopyBtn(div);
+      this._setupCopyBtn(div, rawText);
     }
-    const hasText = typeof message.content === 'string'
-      ? message.content.trim().length > 0
-      : message.content?.some(block => block.type === 'text' && block.text?.trim());
-    div.hidden = !hasText && !div.querySelector('.chat-attachment');
+    div.hidden = !rawText.trim() && !div.querySelector('.chat-attachment');
     this.container.appendChild(div);
     if (thinkingParts.length) this._updateThinking(div, thinkingParts.join('\n\n'), isStreaming);
     if (!isStreaming && div.hidden) div.remove();
@@ -168,7 +169,7 @@ export class MessageRenderer {
   updateStreamingMessage(messageElement, content) {
     const contentDiv = messageElement.querySelector('.message-content');
     if (contentDiv) {
-      contentDiv.innerHTML = this.escapeHtml(content);
+      contentDiv.textContent = content;
       messageElement.hidden = !content.trim();
       this.scrollToBottom();
     }
@@ -176,9 +177,9 @@ export class MessageRenderer {
 
   finalizeStreamingMessage(messageElement, usage = null, thinking = '', blocks = []) {
     const contentDiv = messageElement.querySelector('.message-content');
+    const rawText = contentDiv?.textContent ?? '';
     if (contentDiv) {
       contentDiv.classList.remove('streaming');
-      const rawText = contentDiv.textContent;
       if (thinking) this._updateThinking(messageElement, thinking);
       const hasAttachments = blocks.some(block => ['image', 'file', 'resource_link'].includes(block.type));
       if (!rawText.trim() && !hasAttachments) {
@@ -199,7 +200,7 @@ export class MessageRenderer {
       btn.className = 'message-copy-btn';
       btn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
       messageElement.appendChild(btn);
-      this._setupCopyBtn(messageElement);
+      this._setupCopyBtn(messageElement, rawText);
     }
 
     // Add usage info if available
@@ -230,13 +231,14 @@ export class MessageRenderer {
     this.scrollToBottom();
   }
 
-  _setupCopyBtn(messageEl) {
+  _setupCopyBtn(messageEl, text) {
     const btn = messageEl.querySelector('.message-copy-btn');
     if (!btn) return;
+    if (!text) {
+      btn.remove();
+      return;
+    }
     btn.addEventListener('click', () => {
-      const content = messageEl.querySelector('.message-content');
-      if (!content) return;
-      const text = content.textContent;
       // Fallback for non-HTTPS (LAN access)
       const copyText = (t) => {
         if (navigator.clipboard) return navigator.clipboard.writeText(t);
