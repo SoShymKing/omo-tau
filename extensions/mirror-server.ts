@@ -496,6 +496,10 @@ function readTodoState(ctx: ExtensionContext, current: () => boolean): SessionRe
 }
 
 export default function (pi: ExtensionAPI) {
+  // Task processes inherit their parent's gateway credentials, not its ownership.
+  // Leave persistence and registration entirely to the task runner.
+  if (process.env.OMO_SENPI_TASK_RPC_CHILD === "1") return;
+
   if ("rpc" in pi && isObject(pi.rpc) && typeof pi.rpc.handle === "function") {
     pi.rpc.handle("tau.workerIdentity.v1", () => ({
       version: 1, pid: process.pid, instance: runtime.workerInstance,
