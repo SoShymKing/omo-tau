@@ -92,3 +92,24 @@ test('a tab without its own saved selection retains the shared startup default',
   gateway.acknowledge();
   await ready();
 });
+
+test('deleting a pending selection restores the terminal without changing another tab default', async () => {
+  await open();
+  const requested = gateway.nextSelection();
+  await evaluate(async () => {
+    const key = `tau-selected-session:${location.origin}`;
+    sessionStorage.setItem(key, 'deleted.jsonl');
+  });
+  await view.navigate(gateway.server.url.href);
+  expect((await requested).sessionFile).toBe('deleted.jsonl');
+  await evaluate(() => localStorage.setItem(`tau-selected-session:${location.origin}`, 'other-tab.jsonl'));
+  const fallback = gateway.nextCommand('select_session');
+  gateway.deleteSession('deleted.jsonl');
+  expect((await fallback).sessionFile).toBe('streaming-test.jsonl');
+  gateway.acknowledge();
+  await ready();
+  expect(await evaluate(() => {
+    const key = `tau-selected-session:${location.origin}`;
+    return [sessionStorage.getItem(key), localStorage.getItem(key)];
+  })).toEqual(['streaming-test.jsonl', 'other-tab.jsonl']);
+});

@@ -27,6 +27,7 @@ import QRCode from "qrcode";
 import { HistoryWindow, HistoryCursorError, checkHistoryPath, fileSource, readHistoryPage,
   resolveSnapshotHistory } from "./session-history";
 import { NativeInput } from "./native-input";
+import { prepareDeletion, SessionDeleteError } from "./session-deletion";
 import { WorkerOwnership, workerLaunchPolicy } from "./worker-ownership";
 import { observeAgents } from "./agents-state";
 import { CONVERSATION_VIEW, conversationSnapshot, readConversationPage } from "./conversation-history";
@@ -173,6 +174,7 @@ type TauRuntime = {
   selections: Map<WebSocket, ClientSelection>;
   sessions: Map<string, LiveSession>;
   openings: Map<string, Promise<LiveSession>>;
+  deleting: Set<string>;
   children: Map<string, ChildProcess>;
   ownership: WorkerOwnership;
   starting: Map<string, {
@@ -211,12 +213,13 @@ const runtime: TauRuntime = globalThis.__tauMirrorRuntime ??= {
   server: null, wss: null, ipcServer: null, peer: null, discovery: null,
   discoveryWatch: null, heartbeat: null, reconnectTimer: null,
   clients: new Set(), selections: new Map(), sessions: new Map(),
-  openings: new Map(), children: new Map(), starting: new Map(),
+  openings: new Map(), deleting: new Set(), children: new Map(), starting: new Map(),
   ownership: new WorkerOwnership(),
   requests: new Map(), local: null, localSessionId: null, stopped: false,
   toolAuthority: new ToolAuthority(),
 };
 runtime.workerInstance ??= randomUUID();
+runtime.deleting ??= new Set();
 const DISCOVERY_FILE = path.join(INSTANCES_DIR, "gateway.lock");
 const IPC_NAME = createHash("sha256").update(path.resolve(INSTANCES_DIR)).digest("hex").slice(0, 20);
 const IPC_PATH = process.platform === "win32"
@@ -673,14 +676,17 @@ export default function (pi: ExtensionAPI) {
     for (const client of clients) sendTo(client, message);
   }
 
+  function workerIdle(session: LiveSession) {
+    const state = session.snapshot;
+    return session.kind === "worker" && session.child && session.connected &&
+      !session.pending && !state.isStreaming && !state.isCompacting && !state.hasPendingMessages &&
+      !state.activeWakeSources && !state.waitingForInput && !state.continuationHeld && !state.continuationState;
+  }
+
   function canEvict(session: LiveSession) {
-    return !(session.kind !== "worker" || !session.child || !session.connected ||
-        session.pending || session.snapshot.isStreaming || session.snapshot.isCompacting ||
-        session.snapshot.hasPendingMessages ||
-        session.snapshot.activeWakeSources || session.snapshot.waitingForInput ||
-        session.snapshot.continuationHeld || session.snapshot.continuationState ||
-        [...runtime.selections.values()].some(selection =>
-          selection.sessionId === session.sessionId || selection.pendingSessionId === session.sessionId));
+    return workerIdle(session) && !runtime.deleting.has(fileKey(session.sessionFile)) &&
+      ![...runtime.selections.values()].some(selection =>
+        selection.sessionId === session.sessionId || selection.pendingSessionId === session.sessionId);
   }
 
   function reevaluateIdle(session: LiveSession) {
@@ -692,6 +698,12 @@ export default function (pi: ExtensionAPI) {
       if (!canEvict(session)) return;
       const ownerEpoch = session.snapshot.epoch;
       try {
+        // A missing history cannot supply a sync snapshot. Retire only an
+        // otherwise evictable worker; never unlink a file on the timer path.
+        if (!fs.lstatSync(session.sessionFile, { throwIfNoEntry: false })) {
+          void retireMissingWorker(session).catch(reportWorkerCleanup);
+          return;
+        }
         const snapshot = parseSnapshot(await requestSession(session, { type: "mirror_sync_request" }));
         if (session.snapshot.epoch !== ownerEpoch || snapshot.epoch !== ownerEpoch) return;
         if (snapshot.seq >= session.snapshot.seq) session.snapshot = snapshot;
@@ -716,6 +728,7 @@ export default function (pi: ExtensionAPI) {
       throw new Error("Invalid worker ownership");
     }
     const key = fileKey(snapshot.sessionFile);
+    if (runtime.deleting.has(key)) throw new Error("Session deletion in progress");
     const previous = runtime.sessions.get(key);
     if (previous && previous.pid !== pid && processAlive(previous.pid)) {
       throw new Error("This session is already running in another OMO process");
@@ -751,6 +764,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   function requestSession(session: LiveSession, command: JsonObject): Promise<JsonObject> {
+    if (runtime.deleting.has(fileKey(session.sessionFile))) return Promise.reject(new Error("Session deletion in progress"));
     if (!session.connected) return Promise.reject(new Error("This session is temporarily unavailable"));
     const operational = command.deliveryOnly !== true;
     if (operational) session.pending++;
@@ -1175,6 +1189,7 @@ export default function (pi: ExtensionAPI) {
           if (session.idleTimer) clearTimeout(session.idleTimer);
           session.idleTimer = null;
           session.child = null;
+          session.socket = null;
           session.connected = false;
           announceSession(session);
           runtime.sessions.delete(key);
@@ -1196,6 +1211,7 @@ export default function (pi: ExtensionAPI) {
       throw new Error("Choose a session from the session history");
     }
     const key = fileKey(resolved);
+    if (runtime.deleting.has(key)) throw new Error("Session deletion in progress");
     const active = runtime.sessions.get(key);
     if (active?.connected) return active;
     if (active && processAlive(active.pid)) throw new Error("This session is running but its connection is unavailable");
@@ -1219,6 +1235,52 @@ export default function (pi: ExtensionAPI) {
     runtime.openings.set(key, promise);
     try { return await promise; }
     finally { runtime.openings.delete(key); }
+  }
+
+  function announceDeletion(sessionFile: string) {
+    for (const client of clients) sendTo(client, { type: "session_deleted", sessionFile });
+  }
+
+  async function retireMissingWorker(session: LiveSession) {
+    const key = fileKey(session.sessionFile);
+    if (runtime.sessions.get(key) !== session || !session.child || !canEvict(session)) return;
+    runtime.deleting.add(key);
+    try {
+      await closeWorker(session.child);
+      if (!fs.lstatSync(session.sessionFile, { throwIfNoEntry: false })) announceDeletion(session.sessionFile);
+    } finally {
+      runtime.deleting.delete(key);
+    }
+  }
+
+  async function deleteSession(file: string) {
+    const deletion = prepareDeletion(SESSIONS_DIR, file);
+    const key = fileKey(deletion.target);
+    if (runtime.openings.has(key) || runtime.deleting.has(key)) {
+      throw new SessionDeleteError(409, "Session is changing. Try again shortly.");
+    }
+    const session = runtime.sessions.get(key);
+    const staleTerminal = session?.kind === "terminal" && !session.connected && !processAlive(session.pid);
+    if (session && !staleTerminal && (!workerIdle(session) || !session.child ||
+        !runtime.ownership.matches(session.child, session.pid))) {
+      throw new SessionDeleteError(409, session.kind === "terminal"
+        ? "Close the terminal session before deleting it."
+        : "Session is busy or reconnecting. Try again when it is idle.");
+    }
+    runtime.deleting.add(key);
+    try {
+      if (session?.child) {
+        if (session.idleTimer) clearTimeout(session.idleTimer);
+        await closeWorker(session.child);
+      }
+      const current = runtime.sessions.get(key);
+      if (current && current !== session) throw new SessionDeleteError(409, "Session owner changed");
+      deletion.unlink();
+      runtime.sessions.delete(key);
+      announceDeletion(session?.sessionFile ?? file);
+    } finally {
+      runtime.deleting.delete(key);
+    }
   }
 
   const nativeInputs = new WeakMap<ChildProcess, NativeInput>();
@@ -1351,6 +1413,12 @@ export default function (pi: ExtensionAPI) {
       selection.pendingSessionId = null;
       selection.buffer = null;
       for (const session of runtime.sessions.values()) refreshDelivery(session);
+      // A tab may have missed the deletion while offline. Only a missing
+      // history, not a missing workspace or a worker failure, clears selection.
+      if (isObject(error) && error.code === "ENOENT" && error.path === command.sessionFile &&
+          command.sessionFile !== runtime.local?.metadata().sessionFile) {
+        sendTo(ws, { type: "session_deleted", sessionFile: command.sessionFile });
+      }
       sendTo(ws, {
         type: "response", command: "select_session", id: command.id, success: false,
         error: error instanceof Error ? error.message : String(error),
@@ -2769,27 +2837,29 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
 
     // Session delete
     if (urlPath === "/api/sessions/delete" && req.method === "POST") {
+      if (req.headers.origin && req.headers.origin !== `http://${req.headers.host}` &&
+          req.headers.origin !== `https://${req.headers.host}`) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Delete sessions from the Tau page on this server" }));
+        return;
+      }
       let body = "";
-      req.on("data", (chunk: Buffer) => { body += chunk.toString(); });
-      req.on("end", () => {
+      req.setEncoding("utf8");
+      req.on("data", chunk => { if (body.length <= 65536) body += chunk; });
+      req.on("end", async () => {
         try {
-          const { filePath } = JSON.parse(body);
-          if (!filePath || typeof filePath !== "string") {
-            res.writeHead(400, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ error: "filePath required" }));
-            return;
+          if (body.length > 65536) throw new SessionDeleteError(400, "Request is too large");
+          const input: unknown = JSON.parse(body);
+          if (!isObject(input) || typeof input.filePath !== "string" || !input.filePath) {
+            throw new SessionDeleteError(400, "Choose a session file");
           }
-          if (!fs.existsSync(filePath)) {
-            res.writeHead(404, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ error: "Session not found" }));
-            return;
-          }
-          fs.unlinkSync(filePath);
+          await deleteSession(input.filePath);
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ success: true }));
-        } catch (err: any) {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: err.message }));
+        } catch (error) {
+          const status = error instanceof SessionDeleteError ? error.status : error instanceof SyntaxError ? 400 : 500;
+          res.writeHead(status, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: error instanceof SessionDeleteError ? error.message : "Could not delete session" }));
         }
       });
       return;

@@ -147,6 +147,13 @@ describe("real Tau IPC recovery", () => {
     return { snapshot, body };
   }
 
+  function removeSession(filePath: string) {
+    return fetch(`${base}/api/sessions/delete`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ filePath }),
+    });
+  }
+
   function control(command: Record<string, unknown>) {
     // The gateway fixture executes real extension events in its own context.
     const input = gateway.stdin;
@@ -1122,6 +1129,61 @@ describe("real Tau IPC recovery", () => {
     const { snapshot } = await openWorker();
     // Then early events cannot precede registration and close the pipe.
     expect(snapshot.sessionFile).toBe(sessionFile);
+    expect(client?.sessionReady).toBe(true);
+  }, 20000);
+
+  test.each([false, true])("deleting a selected worker retires it even if history is missing: %s", async missing => {
+    await start();
+    await openWorker();
+    if (missing) await rm(sessionFile);
+    const deleted = next(message => message.type === "session_deleted" && message.sessionFile === sessionFile);
+    expect((await removeSession(sessionFile)).status).toBe(200);
+    await deleted;
+    expect(client?.sessionReady).toBe(false);
+    expect(await Bun.file(sessionFile).exists()).toBe(false);
+    const live = await fetch(`${base}/api/instances`).then(res => res.json());
+    expect(live.sessions.map((s: { kind: string }) => s.kind)).toEqual(["terminal"]);
+    const list = await fetch(`${base}/api/sessions`).then(res => res.json());
+    expect(list.projects[0].sessions.map((s: { file: string }) => s.file)).toEqual(["gateway.jsonl"]);
+    expect((await removeSession(sessionFile)).status).toBe(200);
+  }, 20000);
+
+  test("deletion refuses an opening worker, a busy worker, the terminal and non-session files", async () => {
+    await start();
+    const original = await readFile(sessionFile, "utf8");
+    const armed = outputLine("QA_ADMISSION_ARMED");
+    control({ type: "qa_admission_arm", mode: "hold" });
+    await armed;
+    const held = outputLine("QA_ADMISSION_WAIT");
+    const opening = openWorker();
+    await held;
+    const response = await removeSession(sessionFile);
+    control({ type: "qa_admission_release" });
+    const { snapshot } = await opening;
+    expect(response.status).toBe(409);
+    const busy = next(m => m.type === "session_status" && m.sessionId === snapshot.sessionId && m.isStreaming === true);
+    control({ type: "qa_worker_command", sessionId: snapshot.sessionId, command: {
+      type: "qa_events", events: [{ type: "agent_start" }],
+    } });
+    await busy;
+    expect((await removeSession(sessionFile)).status).toBe(409);
+    expect(await readFile(sessionFile, "utf8")).toBe(original);
+    expect((await removeSession(path.join(path.dirname(sessionFile), "gateway.jsonl"))).status).toBe(409);
+    const outside = path.join(root, "outside.jsonl");
+    await writeFile(outside, original);
+    expect((await removeSession(outside)).status).toBe(403);
+    expect(await readFile(outside, "utf8")).toBe(original);
+  }, 20000);
+
+  test("idle eviction retires a worker whose history was removed without another sync", async () => {
+    await start(false, false, true);
+    const { snapshot } = await openWorker();
+    await client?.selectSession(path.join(path.dirname(sessionFile), "gateway.jsonl"));
+    await rm(sessionFile);
+    const deleted = next(m => m.type === "session_deleted" && m.sessionFile === sessionFile);
+    control({ type: "qa_advance_deadlines", sessionId: snapshot.sessionId });
+    await deleted;
+    expect(diagnostics).not.toContain("Could not confirm idle session");
     expect(client?.sessionReady).toBe(true);
   }, 20000);
 

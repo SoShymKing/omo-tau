@@ -3,9 +3,11 @@
  */
 
 export class SessionSidebar {
-  constructor(container, onSessionSelect) {
+  constructor(container, onSessionSelect, onSessionDelete) {
     this.container = container;
     this.onSessionSelect = onSessionSelect;
+    this.onSessionDelete = onSessionDelete;
+    this.deletionRevision = 0;
     this.activeSessionFile = null;
     this.projects = [];
     this.lastUserInputs = new Map();
@@ -49,12 +51,14 @@ export class SessionSidebar {
   }
 
   async loadSessions() {
+    const revision = this.deletionRevision;
     try {
       this.container.innerHTML = Array.from({length: 6}, () =>
         '<div class="session-skeleton"><div class="session-skeleton-title"></div><div class="session-skeleton-meta"></div></div>'
       ).join('');
       const res = await fetch('/api/sessions');
       const data = await res.json();
+      if (revision !== this.deletionRevision) return this.loadSessions();
       this.projects = data.projects || [];
       for (const project of this.projects) {
         for (const session of project.sessions) {
@@ -96,10 +100,12 @@ export class SessionSidebar {
     // Don't search if query changed since debounce
     if (query !== this.searchQuery) return;
 
+    const revision = this.deletionRevision;
     try {
       const res = await fetch(`/api/search?q=${encodeURIComponent(query)}`);
       const data = await res.json();
       if (query !== this.searchQuery) return; // stale
+      if (revision !== this.deletionRevision) return this.fullTextSearch(query);
 
       this._searchResults = data.results || [];
       this.renderSearchResults();
@@ -309,7 +315,7 @@ export class SessionSidebar {
       { icon: isFav ? '★' : '☆', label: isFav ? 'Unfavourite' : 'Favourite', action: () => this.toggleFavourite(session.filePath) },
       { icon: '✎', label: 'Rename', action: () => this.startRename(itemEl) },
       { icon: '📋', label: 'Export HTML', action: () => this.exportSession(session) },
-      { icon: '🗑', label: 'Delete', action: () => this.deleteSession(session, itemEl) },
+      { icon: '🗑', label: 'Delete', action: () => this.deleteSession(session) },
     ];
 
     for (const item of items) {
@@ -381,7 +387,24 @@ export class SessionSidebar {
     });
   }
 
-  async deleteSession(session, itemEl) {
+  removeSession(filePath) {
+    this.deletionRevision++;
+    this.closeContextMenu();
+    this.lastUserInputs.delete(filePath);
+    if (this.activeSessionFile === filePath) this.clearActive();
+    const keep = session => session.filePath !== filePath;
+    for (const project of this.projects) project.sessions = project.sessions.filter(keep);
+    this.projects = this.projects.filter(project => project.sessions.length);
+    if (this._searchResults) this._searchResults = this._searchResults.filter(keep);
+    this.favourites = JSON.parse(localStorage.getItem('tau-favourites') || '[]');
+    if (this.isFavourite(filePath)) {
+      this.favourites = this.favourites.filter(file => file !== filePath);
+      this.saveFavourites();
+    }
+    this.render();
+  }
+
+  async deleteSession(session) {
     if (!confirm(`Delete "${session.name || session.firstMessage || 'this session'}"?`)) return;
     try {
       const res = await fetch('/api/sessions/delete', {
@@ -389,22 +412,14 @@ export class SessionSidebar {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ filePath: session.filePath }),
       });
-      if (res.ok) {
-        itemEl.remove();
-        // Remove from favourites if present
-        const favIdx = this.favourites.indexOf(session.filePath);
-        if (favIdx >= 0) {
-          this.favourites.splice(favIdx, 1);
-          this.saveFavourites();
-        }
-        // If this was the active session, clear it
-        if (session.filePath === this.activeSessionFile) {
-          this.clearActive();
-          if (this.onSessionSelect) this.onSessionSelect(null, null);
-        }
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        throw new Error(data?.error || `Session deletion failed (${res.status})`);
       }
+      if (this.onSessionDelete) this.onSessionDelete(session.filePath);
+      else this.removeSession(session.filePath);
     } catch (e) {
-      console.error('[Sidebar] Delete failed:', e);
+      window.alert(`Could not delete session. ${e.message}`);
     }
   }
 
