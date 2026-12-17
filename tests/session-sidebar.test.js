@@ -350,6 +350,27 @@ describe('session ordering in the real browser renderer', () => {
       paths: rowPaths(), time: container.querySelector('.session-meta > span').textContent,
     }))).toEqual({ paths: ['older', 'newer'], time: 'Just now' });
   });
+
+  test('deletion removes favourites and search hits even when an earlier list response arrives late', async () => {
+    let release;
+    listReply = new Promise(resolve => { release = resolve; });
+    const requested = new Promise(resolve => { listRequested = resolve; });
+    await evaluate(async () => {
+      sidebar.toggleFavourite('older');
+      sidebar.searchQuery = 'older';
+      await sidebar.fullTextSearch('older');
+      window.loading = sidebar.loadSessions();
+    });
+    await requested;
+    await evaluate(() => sidebar.removeSession('older'));
+    listReply = { projects: [{ path: 'alpha', sessions: [{ filePath: 'newest', name: 'Keep' }] }] };
+    release({ projects: [{ path: 'alpha', sessions: [{ filePath: 'older', name: 'Deleted' }] }] });
+    expect(await evaluate(async () => {
+      await window.loading;
+      sidebar.setSortMode('latest');
+      return [rowPaths(), sidebar.isFavourite('older'), sidebar._searchResults];
+    })).toEqual([['newest'], false, []]);
+  });
 });
 
 describe('delivered input ordering in the real application', () => {

@@ -221,6 +221,9 @@ export async function createStreamingGateway({
     sendStatus(status) {
       socket.send(JSON.stringify({ ...session, ...status, type: 'session_status' }));
     },
+    deleteSession(sessionFile) {
+      socket.send(JSON.stringify({ type: 'session_deleted', sessionFile }));
+    },
     respond(response) {
       socket.send(JSON.stringify({ ...session, type: 'response', ...response }));
     },

@@ -42,7 +42,8 @@ let dialogHandler = new DialogHandler(document.getElementById('dialog-container'
 // Session sidebar
 const sidebar = new SessionSidebar(
   document.getElementById('session-list'),
-  handleSessionSelect
+  handleSessionSelect,
+  file => wsClient.forgetSession(file)
 );
 sidebar.container.addEventListener('animationstart', event => {
   if (event.animationName !== 'pulse' || event.pseudoElement !== '::before' ||
@@ -807,6 +808,35 @@ wsClient.addEventListener('stateUpdate', (e) => {
 wsClient.addEventListener('sessionStatus', (e) => {
   sessionStatusRevision++;
   updateSessionStatus(e.detail);
+});
+
+wsClient.addEventListener('sessionDeleted', ({ detail: file }) => {
+  sessionStatusRevision++;
+  liveSessions = liveSessions.filter(session => session.sessionFile !== file);
+  sidebar.removeSession(file);
+  updateMirrorLiveIndicator();
+  for (const storage of [sessionStorage, localStorage]) {
+    if (storage.getItem(selectedSessionKey) === file) storage.removeItem(selectedSessionKey);
+  }
+  const cached = previewCache.get(file);
+  if (cached) {
+    previewCacheBytes -= cached.bytes;
+    previewCache.delete(file);
+  }
+  if (toolOwnerFile === file) toolOwnerFile = null;
+  if (state.sessionFile === file) {
+    // Never redirect a tab that has already moved to a different conversation.
+    const fallback = wsClient.defaultSessionFile;
+    if (fallback && fallback !== file) {
+      switchSession(fallback, { previewOnly: !wsClient.gatewayReady, shareSelection: false }).catch(error => {
+        if (error.name !== 'AbortError') messageRenderer.renderError(error.message);
+      });
+    } else {
+      state.sessionFile = null;
+      location.reload();
+    }
+  }
+  state.sessions.delete(file);
 });
 
 wsClient.addEventListener('response', (e) => {
@@ -2324,7 +2354,7 @@ async function handleSessionSelect(session, project) {
   }
 }
 
-function switchSession(sessionFile, { previewOnly = false } = {}) {
+function switchSession(sessionFile, { previewOnly = false, shareSelection = true } = {}) {
   toolDetails.cancelAll();
   const sameSession = state.sessionFile === sessionFile && historyState?.loaded === true;
   const scrollAnchor = sameSession && !followOutput
@@ -2335,7 +2365,7 @@ function switchSession(sessionFile, { previewOnly = false } = {}) {
   snapshotPreparation = null;
   invalidateRender(sameSession);
   historyState?.controller.abort();
-  const selection = { generation: ++selectionGeneration, sessionFile, phase: previewOnly ? 'waiting' : 'preparing', error: '' };
+  const selection = { generation: ++selectionGeneration, sessionFile, shareSelection, phase: previewOnly ? 'waiting' : 'preparing', error: '' };
   rightSidebar.close(false);
   agentsPanel.selectSession(sessionFile);
   sessionPreview = selection;
@@ -2375,7 +2405,7 @@ function switchSession(sessionFile, { previewOnly = false } = {}) {
   renderQueuedMessages();
   sidebar.setActive(sessionFile);
   sessionStorage.setItem(selectedSessionKey, sessionFile);
-  localStorage.setItem(selectedSessionKey, sessionFile);
+  if (shareSelection) localStorage.setItem(selectedSessionKey, sessionFile);
   fileBrowser.loadId++;
   fileBrowser.currentPath = null;
   fileList.replaceChildren();
@@ -2593,7 +2623,7 @@ function applyMirrorSync(data) {
   session.continuationState = data.continuationState || null;
   session.streamStats = data.streamStats || { count: 0, lastReceivedAt: null };
   sessionStorage.setItem(selectedSessionKey, data.sessionFile);
-  localStorage.setItem(selectedSessionKey, data.sessionFile);
+  if (sessionPreview?.shareSelection !== false) localStorage.setItem(selectedSessionKey, data.sessionFile);
   messageInput.value = session.draft;
   pendingImages = session.images;
   pendingFilePaths = session.filePaths;

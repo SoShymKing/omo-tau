@@ -176,6 +176,20 @@ export class WebSocketClient extends EventTarget {
     this.pendingSelection = null;
   }
 
+  forgetSession(sessionFile) {
+    if (!sessionFile) return;
+    if (this.pendingSelection?.sessionFile === sessionFile) {
+      this.rejectSelection(new DOMException('Session deleted', 'AbortError'));
+    }
+    if (this.sessionFile === sessionFile) {
+      this.sessionReady = false;
+      this.sessionId = null;
+      this.sessionFile = null;
+      this.epoch = null;
+    }
+    this.dispatchEvent(new CustomEvent('sessionDeleted', { detail: sessionFile }));
+  }
+
   selectSession(sessionFile, { view } = {}) {
     if (!this.isConnected || !this.gatewayReady) {
       return Promise.reject(new Error('Session selection is unavailable while disconnected'));
@@ -214,7 +228,11 @@ export class WebSocketClient extends EventTarget {
         clearTimeout(this.connectionTimer);
         this.connectionTimer = null;
         this.gatewayReady = message.mode === 'gateway';
+        this.defaultSessionFile = message.defaultSessionFile;
         this.dispatchEvent(new CustomEvent('stateUpdate', { detail: message }));
+        break;
+      case 'session_deleted':
+        this.forgetSession(message.sessionFile);
         break;
       case 'session_status':
         if (message.sessionId === this.sessionId &&
