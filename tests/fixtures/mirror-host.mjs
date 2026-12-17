@@ -225,6 +225,7 @@ const api = {
   getCommands: () => [],
   session: {
     async persistHeaderNow() {
+      if (process.env.QA_START_PROBE === '1') console.log('QA_PERSIST_HEADER');
       for (const event of JSON.parse(process.env.QA_STARTUP_EXTENSION_EVENTS || '[]')) {
         api.events.emit('senpi:extension-rpc-event', event);
       }
@@ -648,6 +649,10 @@ if (process.env.QA_POSIX_TOPOLOGY && process.env.TAU_WORKER_NONCE) await qaPeer(
 if (process.env.QA_INIT_GUARD === '1' && process.env.TAU_WORKER_NONCE && !shuttingDown)
   await new Promise(resolve => { releaseStartup = resolve; });
 if (!shuttingDown) for (const handler of handlers.get('session_start') || []) await handler({}, ctx);
+if (process.env.QA_START_PROBE === '1') {
+  console.log(`QA_LOCAL ${Boolean(globalThis.__tauMirrorRuntime?.local)}`);
+  process.stdin.emit('end');
+}
 if (process.env.QA_EARLY_EVENT === '1') {
   for (const handler of handlers.get('agent_start') || []) await handler({ type: 'agent_start' }, ctx);
 }
