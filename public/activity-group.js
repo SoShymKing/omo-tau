@@ -5,6 +5,27 @@
 const lazyGroups = new WeakMap();
 const activityOwners = new WeakMap();
 
+function createActivityDisclosure(className, title) {
+  const disclosure = document.createElement('details');
+  disclosure.className = className;
+  disclosure.innerHTML = `
+    <summary class="activity-summary">
+      <svg class="activity-chevron" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="m4 2 4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+      <span class="activity-title"></span>
+    </summary>
+    <div class="activity-items"></div>`;
+  disclosure.querySelector('.activity-title').textContent = title;
+  return disclosure;
+}
+
+export function createCompactionHistory(summary, id) {
+  if (typeof summary !== 'string' || !summary.trim()) return null;
+  const row = createActivityDisclosure('compaction-history', 'Context compacted');
+  row.querySelector('.activity-items').textContent = summary;
+  if (typeof id === 'string' && id) row.dataset.compactionId = id;
+  return row;
+}
+
 export function refreshActivityGroup(element) {
   const group = activityOwners.get(element) || element.closest('.activity-group');
   if (!group) return;
@@ -62,17 +83,11 @@ function activityGroup(container, element) {
   }
   let group = previous?.matches('.activity-group') ? previous : null;
   if (!group) {
-    group = document.createElement('details');
-    group.className = 'activity-group';
-    group.innerHTML = `
-      <summary class="activity-summary">
-        <svg class="activity-chevron" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="m4 2 4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
-        <span class="activity-title">Activity</span>
-        <span class="activity-thinking"></span>
-        <span class="activity-tools"></span>
-        <span class="activity-status"></span>
-      </summary>
-      <div class="activity-items"></div>`;
+    group = createActivityDisclosure('activity-group', 'Activity');
+    group.querySelector('.activity-summary').insertAdjacentHTML('beforeend', `
+      <span class="activity-thinking"></span>
+      <span class="activity-tools"></span>
+      <span class="activity-status"></span>`);
     container.insertBefore(group, before);
   }
   return group;
