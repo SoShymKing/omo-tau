@@ -9,7 +9,7 @@ import { ToolCardRenderer } from './tool-card.js';
 import { LazyToolCardRenderer } from './lazy-tool-card.js';
 import { ToolDetailClient } from './tool-details.js';
 import { ConversationSets, joinConversation, selectConversation } from './conversation-sets.js';
-import { mergeActivityGroups } from './activity-group.js';
+import { createCompactionHistory, mergeActivityGroups } from './activity-group.js';
 import { TodoPanelRenderer, TodoHistoryRenderer } from './todo-panel.js';
 import { DialogHandler } from './dialogs.js';
 import { QuestionPanel } from './questions.js';
@@ -112,8 +112,12 @@ function configureHistoryView(page) {
   toolOwnerFile = state.sessionFile;
 }
 
+function conversationTarget() {
+  return conversationSets.enabled && conversationSets.current?.body || messagesContainer;
+}
+
 function routeConversation() {
-  const target = conversationSets.enabled && conversationSets.current?.body || messagesContainer;
+  const target = conversationTarget();
   messageRenderer.container = target;
   toolCardRenderer.container = target;
 }
@@ -970,7 +974,7 @@ function handleCompactionStart() {
   el.className = 'system-message compaction-message';
   el.id = 'compaction-indicator';
   el.innerHTML = '<span class="compaction-spinner">⟳</span> Compacting context…';
-  messagesContainer.appendChild(el);
+  conversationTarget().appendChild(el);
   messageRenderer.scrollToBottom();
   updateUI();
 }
@@ -979,17 +983,23 @@ function handleCompactionEnd(event) {
   state.getSession().isCompacting = false;
   const succeeded = !event.aborted && !event.error && !event.skipped && event.accepted !== false;
   const indicator = document.getElementById('compaction-indicator');
-  if (indicator) {
-    const summary = event.summary || event.result?.summary;
+  const row = succeeded ? createCompactionHistory(event.summary || event.result?.summary, event.result?.id) : null;
+  const id = row?.dataset.compactionId;
+  const duplicate = id && messagesContainer.querySelector(`[data-compaction-id="${CSS.escape(id)}"]`);
+  if (duplicate) indicator?.remove();
+  else if (row) {
+    if (indicator) indicator.replaceWith(row);
+    else conversationTarget().appendChild(row);
+  } else if (indicator) {
     indicator.textContent = event.aborted ? 'Context compaction stopped'
       : event.error ? `Context compaction failed: ${event.error}`
       : !succeeded ? 'Context compaction skipped'
-      : `Context compacted${summary ? ` — ${summary}` : ''}`;
+      : 'Context compacted';
     indicator.classList.add('compaction-done');
     indicator.removeAttribute('id');
   }
-  // Failed or skipped summaries do not replace the current context.
-  if (succeeded) lastInputTokens = 0;
+  // Only a new successful compaction replaces the current context.
+  if (succeeded && !duplicate) lastInputTokens = 0;
   updateTokenUsage();
   updateUI();
 }
@@ -2844,8 +2854,10 @@ function renderSessionHistory(entries, prepend = false, offsets = [], conversati
   let target = prepend ? document.createElement('div') : messagesContainer;
   const chunks = conversation ? conversationSets.begin(conversation) : null;
   const todoHistory = prepend ? new TodoHistoryRenderer() : todoHistoryRenderer;
+  const compactionIds = new Set([...messagesContainer.querySelectorAll('[data-compaction-id]')]
+    .map(row => row.dataset.compactionId));
   const displayCount = () => [...messagesContainer.querySelectorAll(
-    '.message:not([hidden]), .tool-card, .task-history, .thinking-block'
+    '.message:not([hidden]), .tool-card, .task-history, .thinking-block, .compaction-history'
   )].filter(element => getComputedStyle(element).display !== 'none').length;
   const displayed = displayCount();
   messageRenderer.container = target;
@@ -2862,6 +2874,15 @@ function renderSessionHistory(entries, prepend = false, offsets = [], conversati
         ? `${historyState.source.fileId}:${offsets[index]}` : '';
       if (entry.type === 'custom' && entry.customType === 'senpi.todo-state') {
         todoHistory.render(entry.data, target);
+        continue;
+      }
+      if (entry.type === 'compaction') {
+        if (compactionIds.has(entry.id)) continue;
+        const row = createCompactionHistory(entry.summary, entry.id);
+        if (!row) continue;
+        if (row.dataset.compactionId) compactionIds.add(row.dataset.compactionId);
+        if (historyKey) row.dataset.historyKey = historyKey;
+        target.appendChild(row);
         continue;
       }
       if (entry.type !== 'message') continue;

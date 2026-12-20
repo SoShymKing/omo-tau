@@ -2395,7 +2395,8 @@ code {
 .thinking-content.expanded { display: block; }
 
 /* Consecutive thinking/tool activity: one compact disclosure between replies. */
-.activity-group {
+.activity-group,
+.compaction-history {
   flex-shrink: 0;
   min-width: 0;
   border: 1px solid var(--border);
@@ -2423,7 +2424,7 @@ code {
 .activity-summary:active { background: var(--bg-glass-active); }
 .activity-title { font-weight: 600; color: var(--text-primary); }
 .activity-chevron { flex-shrink: 0; }
-.activity-group[open] > .activity-summary .activity-chevron { transform: rotate(90deg); }
+:is(.activity-group, .compaction-history)[open] > .activity-summary .activity-chevron { transform: rotate(90deg); }
 .activity-status { margin-left: auto; color: var(--text-primary); overflow-wrap: anywhere; }
 .activity-group.has-errors > .activity-summary .activity-status { font-weight: 600; }
 .activity-summary > span:empty { display: none; }
@@ -2431,6 +2432,12 @@ code {
 .activity-group[open] > .activity-items { display: flex; flex-direction: column; gap: 4px; }
 .activity-items > .message { max-width: 100%; width: 100%; animation: none; }
 .activity-items > .tool-card { margin: 0; }
+
+.compaction-history > .activity-items {
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 
 /* Hide thinking blocks when toggled off */
 body.hide-thinking .thinking-block { display: none !important; }

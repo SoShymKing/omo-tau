@@ -261,6 +261,25 @@ Use native keyboard disclosure and focus-visible styling, without height animati
 or scroll-to-bottom on a manual toggle. Night/Clean and narrow/wide views are the
 verification matrix. No new dependency or application-wide redesign.
 
+### Compaction Activity
+
+Layout: keep compaction in the existing chronological Activity stack; scroll
+owner: `#messages`. Use the current conversation response when available, or the
+flat transcript. The row separates adjacent Activity groups, even across pages.
+
+Primary action: toggle **Context compacted**. Information order: label, then
+verbatim summary when open. Reuse the Activity shell and chevron; keep the summary
+visible with Show thinking off. Preserve line breaks and wrap long words. No
+preview, count, nested control, automatic open, or scroll on toggle.
+
+| State and source | Visible | Next action | Requests | Must not show | Leaves by |
+| --- | --- | --- | --- | --- | --- |
+| Start event or active status | Existing progress | Existing Stop control | Unchanged | Completed row for this run | End event or idle status |
+| Idle without outcome | No progress for this run | None | None | Inferred success | End event or saved history |
+| Successful summary or saved compaction | Closed **Context compacted** | Open | None | Summary text while closed | Native toggle |
+| Open disclosure | Label and plain-text summary | Close | None | Nested scrolling | Native toggle |
+| Failure, stop, skip, or success without summary | Existing plain outcome if progress was present | None on row | None | Empty disclosure | History rebuild |
+
 ## 14. Session ordering
 
 A labelled native select below the sidebar search offers Default and Latest.
