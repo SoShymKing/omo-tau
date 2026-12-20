@@ -27,6 +27,7 @@ import QRCode from "qrcode";
 import { HistoryWindow, HistoryCursorError, checkHistoryPath, fileSource, readHistoryPage,
   resolveSnapshotHistory } from "./session-history";
 import { NativeInput } from "./native-input";
+import { generatedImageRequest, resolveGeneratedImage } from "./generated-image";
 import { prepareDeletion, SessionDeleteError } from "./session-deletion";
 import { WorkerOwnership, workerLaunchPolicy } from "./worker-ownership";
 import { observeAgents } from "./agents-state";
@@ -2417,11 +2418,7 @@ export default function (pi: ExtensionAPI) {
       fail(405, "Method not allowed");
       return;
     }
-    let filePath: string;
-    let download: boolean;
-    try {
-      const url = new URL(req.url || "/", "http://localhost");
-      decodeURIComponent(url.search);
+    function runtimePath(url: URL) {
       const sessionId = url.searchParams.get("sessionId");
       if (!sessionId) { fail(400, "sessionId required"); return; }
       const session = [...runtime.sessions.values()].find(value => value.sessionId === sessionId);
@@ -2446,20 +2443,37 @@ export default function (pi: ExtensionAPI) {
       }
       const expanded = localPath === "~" ? USER_HOME
         : /^~[/\\]/.test(localPath) ? path.join(USER_HOME, localPath.slice(2)) : localPath;
-      filePath = path.resolve(session.cwd, expanded);
+      const filePath = path.resolve(session.cwd, expanded);
       if (isNetworkPath(filePath)) { fail(400, "Network paths are not supported"); return; }
-      download = url.searchParams.get("download") === "1";
-    } catch {
-      fail(400, "Invalid file path");
-      return;
+      return filePath;
     }
 
     let file: fs.promises.FileHandle | undefined;
     try {
-      if (!(await fs.promises.stat(filePath)).isFile()) { fail(400, "Path is not a regular file"); return; }
+      const url = new URL(req.url || "/", "http://localhost");
+      decodeURIComponent(url.search);
+      const download = url.searchParams.get("download") === "1";
+      let filePath: string;
+      let expected: fs.Stats | undefined;
+      if (url.pathname === "/api/generated-image") {
+        const request = generatedImageRequest(url.searchParams);
+        if (!request) { fail(400, "Invalid image request"); return; }
+        const image = await resolveGeneratedImage(SESSIONS_DIR, request);
+        if (!image) { fail(403, "Image not available for this message"); return; }
+        filePath = image.filePath;
+        expected = image.stat;
+      } else {
+        const local = runtimePath(url);
+        if (!local) return;
+        filePath = local;
+        if (!(await fs.promises.stat(filePath)).isFile()) { fail(400, "Path is not a regular file"); return; }
+      }
       file = await fs.promises.open(filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
       const stat = await file.stat();
       if (res.destroyed) return;
+      if (expected && (stat.dev !== expected.dev || stat.ino !== expected.ino)) {
+        fail(403, "Image changed"); return;
+      }
       if (!stat.isFile()) { fail(400, "Path is not a regular file"); return; }
       const ext = path.extname(filePath).toLowerCase();
       const types: Record<string, string> = {
@@ -2488,7 +2502,9 @@ export default function (pi: ExtensionAPI) {
       if (res.destroyed) return;
       if (res.headersSent) { res.destroy(error instanceof Error ? error : undefined); return; }
       const code = error instanceof Error && "code" in error ? error.code : undefined;
-      if (code === "ENOENT" || code === "ENOTDIR") fail(404, "File not found");
+      if (error instanceof ToolDetailsError) fail(error.status, "Session not available");
+      else if (error instanceof URIError || error instanceof TypeError) fail(400, "Invalid file path");
+      else if (code === "ENOENT" || code === "ENOTDIR") fail(404, "File not found");
       else if (code === "EACCES" || code === "EPERM") fail(403, "File is not accessible");
       else if (code === "EISDIR" || code === "EINVAL" || code === "ENAMETOOLONG") fail(400, "Invalid file path");
       else fail(500, "Could not read file");
@@ -2509,7 +2525,7 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    if (urlPath === "/api/file") {
+    if (urlPath === "/api/file" || urlPath === "/api/generated-image") {
       void serveLocalFile(req, res);
       return;
     }

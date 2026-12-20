@@ -114,6 +114,71 @@ function previewImage(dialog, status, src, name) {
   image.src = src;
 }
 
+function attachmentList(container) {
+  let list = container.querySelector(':scope > .attachment-list');
+  if (!list) {
+    list = document.createElement('div');
+    list.className = 'attachment-list';
+    list.setAttribute('aria-label', 'Attachments');
+    container.prepend(list);
+  }
+  return list;
+}
+
+function imageAttachment(image, src, name, downloadUrl) {
+  image.dataset.attachment = '';
+  image.loading = 'lazy';
+  image.src = src;
+  const wrapper = document.createElement('div');
+  wrapper.className = 'chat-attachment attachment-image';
+  const open = document.createElement('button');
+  open.className = 'attachment-thumbnail';
+  open.type = 'button';
+  open.setAttribute('aria-label', `View ${name}`);
+  open.addEventListener('click', () => {
+    open.focus();
+    const { dialog, status } = createViewer(name, downloadUrl);
+    previewImage(dialog, status, src, name);
+  });
+  open.appendChild(image);
+  wrapper.appendChild(open);
+  return wrapper;
+}
+
+function savedImageOwner(history) {
+  if (!Number.isSafeInteger(history?.offset) || history.offset <= 0 || typeof history.sessionFile !== 'string') return null;
+  const parts = history.sessionFile.split(/[/\\]/);
+  const file = parts.pop();
+  const dir = parts.pop();
+  const invalidSegment = /[\\/:*?"<>|\x00-\x1f]|[. ]$/;
+  if (!dir || invalidSegment.test(dir) || invalidSegment.test(file) ||
+      !file.endsWith('.jsonl') || file === '.jsonl') return null;
+  return { dir, file, offset: history.offset };
+}
+
+export function appendGeneratedImages(container, names, sessionId, history) {
+  if (!names.size) return;
+  const owner = savedImageOwner(history);
+  for (const name of names) {
+    const path = `generated-images/${name}`;
+    const savedUrl = owner && `/api/generated-image?${new URLSearchParams({ ...owner, name })}`;
+    const src = savedUrl || localFileUrl(path, sessionId);
+    if (!src) {
+      const label = document.createElement('span');
+      label.className = 'attachment-status';
+      label.textContent = name;
+      label.title = 'Available when the session is ready';
+      container.appendChild(label);
+      continue;
+    }
+    const downloadUrl = savedUrl ? `${savedUrl}&download=1` : localFileUrl(path, sessionId, true);
+    const image = document.createElement('img');
+    image.className = 'message-image';
+    image.alt = name;
+    attachmentList(container).appendChild(imageAttachment(image, src, name, downloadUrl));
+  }
+}
+
 async function showFile(url, name, downloadUrl) {
   const { dialog, status } = createViewer(name, downloadUrl);
   const controller = new AbortController();
@@ -171,17 +236,8 @@ async function showFile(url, name, downloadUrl) {
 }
 
 export function enhanceAttachments(container, sessionId) {
-  let list = container.querySelector(':scope > .attachment-list');
-  function addAttachment(element, attachment) {
-    if (!list) {
-      list = document.createElement('div');
-      list.className = 'attachment-list';
-      list.setAttribute('aria-label', 'Attachments');
-      container.prepend(list);
-    }
-    const parent = element.parentElement;
-    element.replaceWith(attachment);
-    list.appendChild(attachment);
+  function addAttachment(parent, attachment) {
+    attachmentList(container).appendChild(attachment);
     if (parent?.tagName === 'P' && !parent.textContent.trim() && !parent.children.length) parent.remove();
   }
   const elements = container.querySelectorAll('img:not([data-attachment]), a:not(.attachment-action):not([data-attachment])');
@@ -210,7 +266,9 @@ export function enhanceAttachments(container, sessionId) {
         void showFile(url, name, localFileUrl(original, sessionId, true));
       });
       wrapper.appendChild(open);
-      addAttachment(element, wrapper);
+      const parent = element.parentElement;
+      element.remove();
+      addAttachment(parent, wrapper);
       continue;
     }
     const image = element;
@@ -229,22 +287,7 @@ export function enhanceAttachments(container, sessionId) {
     const name = image.alt && image.alt !== 'Attached image' ? image.alt
       : original.startsWith('data:') ? 'image.png' : filename(original);
     const downloadUrl = localFileUrl(original, sessionId, true) || src;
-    image.dataset.attachment = '';
-    image.src = src;
-    image.loading = 'lazy';
-    const wrapper = document.createElement('div');
-    wrapper.className = 'chat-attachment attachment-image';
-    const open = document.createElement('button');
-    open.className = 'attachment-thumbnail';
-    open.type = 'button';
-    open.setAttribute('aria-label', `View ${name}`);
-    open.addEventListener('click', () => {
-      open.focus();
-      const { dialog, status } = createViewer(name, downloadUrl);
-      previewImage(dialog, status, src, name);
-    });
-    addAttachment(image, wrapper);
-    open.appendChild(image);
-    wrapper.appendChild(open);
+    const parent = image.parentElement;
+    addAttachment(parent, imageAttachment(image, src, name, downloadUrl));
   }
 }

@@ -243,7 +243,7 @@ function showPreviewPage(page) {
   historyState.offsets = page.history?.offsets || [];
   historyState.view = page.view;
   historyState.conversation = page.conversation;
-  renderSessionHistory(historyState.entries, false, historyState.offsets, page.conversation);
+  renderSessionHistory(historyState.entries, false, historyState.offsets, page.conversation, historyState.sessionFile);
   toolCardRenderer.restoreDisclosure?.(state.getSession().toolDisclosure || new Map());
   renderPendingPrompts();
   if (!page.entries?.length && historyState.before == null && !state.getSession().pendingPrompts.size) {
@@ -415,7 +415,7 @@ async function loadEarlierHistory() {
       const height = messagesContainer.scrollHeight;
       const top = messagesContainer.scrollTop;
       const progress = renderSessionHistory(fresh.map(item => item.entry), true, fresh.map(item => item.offset),
-        selectConversation(page.conversation, fresh.map(item => item.index)));
+        selectConversation(page.conversation, fresh.map(item => item.index)), selected.sessionFile);
       const merged = joinHistoryPage(selected, page, true);
       selected.entries = merged.entries;
       selected.offsets = merged.history?.offsets || [];
@@ -2678,7 +2678,7 @@ function applyMirrorSync(data) {
   hideCompactButton();
 
   if (historyState.entries.length > 0) {
-    renderSessionHistory(historyState.entries, false, historyState.offsets, page.conversation);
+    renderSessionHistory(historyState.entries, false, historyState.offsets, page.conversation, data.sessionFile);
   } else if (historyState.before == null && !data.streamingMessage && !data.toolExecutions?.length) {
     messageRenderer.renderWelcome();
   }
@@ -2836,7 +2836,7 @@ pollInstances();
 // Session history rendering
 // ═══════════════════════════════════════
 
-function renderSessionHistory(entries, prepend = false, offsets = [], conversation) {
+function renderSessionHistory(entries, prepend = false, offsets = [], conversation, sessionFile) {
   console.log(`[History] Rendering ${entries.length} entries`);
   let userCount = 0, assistantCount = 0, toolCardCount = 0, toolResultCount = 0;
   const lastTokens = lastInputTokens;
@@ -2922,6 +2922,7 @@ function renderSessionHistory(entries, prepend = false, offsets = [], conversati
               content: contentBlocks.length > 0 ? contentBlocks : text,
               usage: msg.usage,
               entryId: entry.id,
+              history: { sessionFile, offset: offsets[index] },
             },
             false,
             true
