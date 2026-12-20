@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -244,5 +244,171 @@ describe("authenticated local file HTTP endpoint", () => {
     const response = await request("same.txt", firstId, "POST");
     expect(response.status).toBe(405);
     expect(response.headers.get("allow")).toBe("GET, HEAD");
+  });
+
+  describe("saved generated images", () => {
+    let project: string;
+    let cwd: string;
+    let offset: string;
+    const name = "ig_live.png";
+    const marker = `Generated image: generated-images\\${name}`;
+    const entry = (text: string, role = "assistant", type = "text") =>
+      ({ type: "message", message: { role, content: [{ type, text }] } });
+
+    function generatedUrl(params: Record<string, string> = {}) {
+      const url = new URL("/api/generated-image", base);
+      url.search = new URLSearchParams({ dir: "project", file: "saved.jsonl", offset, name, ...params }).toString();
+      return url;
+    }
+
+    function generated(params: Record<string, string> = {}, method = "GET") {
+      return fetch(generatedUrl(params), { method, headers: { authorization } });
+    }
+
+    beforeAll(async () => {
+      project = path.join(root, ".omo/agent/sessions/project");
+      cwd = path.join(root, "saved workspace");
+      await mkdir(path.join(cwd, "generated-images"), { recursive: true });
+      await writeFile(path.join(cwd, "generated-images", name), image);
+      const prefix = JSON.stringify({ type: "session", id: "saved", cwd }) + "\r\n" +
+        JSON.stringify(entry("한글", "user")) + "\r\n";
+      await writeFile(path.join(project, "saved.jsonl"), prefix +
+        JSON.stringify(entry(`${marker}\r\nRevised prompt: a pixel`)) + "\r\n");
+      const response = await fetch(`${base}/api/sessions/project/saved.jsonl?view=conversation-v1`, { headers: { authorization } });
+      expect(response.status).toBe(200);
+      const page = await response.json();
+      expect(page.history.offsets[1]).toBe(Buffer.byteLength(prefix));
+      offset = String(page.history.offsets[1]);
+    });
+
+    test("streams the exact persisted image without registering a runtime session", async () => {
+      const get = await generated();
+      expect(get.status).toBe(200);
+      expect(Buffer.from(await get.arrayBuffer())).toEqual(image);
+      expect(get.headers.get("content-type")).toBe("image/png");
+      expect(get.headers.get("content-length")).toBe(String(image.length));
+      expect(get.headers.get("content-disposition")).toStartWith(`inline; filename="${name}"`);
+      expect(get.headers.get("cache-control")).toBe("no-store");
+      expect(get.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(get.headers.get("content-security-policy")).toBe("sandbox; default-src 'none'");
+      const head = await generated({}, "HEAD");
+      expect(head.status).toBe(200);
+      for (const key of ["content-type", "content-length", "content-disposition", "cache-control", "x-content-type-options", "content-security-policy"]) {
+        expect(head.headers.get(key)).toBe(get.headers.get(key));
+      }
+      expect((await head.arrayBuffer()).byteLength).toBe(0);
+      const download = await generated({ download: "1" });
+      expect(download.headers.get("content-disposition")).toStartWith(`attachment; filename="${name}"`);
+      expect(Buffer.from(await download.arrayBuffer())).toEqual(image);
+      expect((await request(path.join(cwd, "generated-images", name), "saved")).status).toBe(404);
+    });
+
+    test("accepts slash markers without a prompt or final JSONL newline", async () => {
+      const file = "formats.jsonl";
+      const header = JSON.stringify({ type: "session", id: "formats", cwd }) + "\n";
+      for (const ext of ["jpg", "jpeg", "webp"]) {
+        const name = `ig_Test-1_a.${ext}`;
+        await writeFile(path.join(cwd, "generated-images", name), binary);
+        await writeFile(path.join(project, file), header + JSON.stringify(entry(`Generated image: generated-images/${name}`)));
+        const response = await generated({ file, name, offset: String(Buffer.byteLength(header)) });
+        expect(response.status).toBe(200);
+        expect(response.headers.get("content-type")).toBe(ext === "webp" ? "image/webp" : "image/jpeg");
+        expect(Buffer.from(await response.arrayBuffer())).toEqual(binary);
+      }
+    });
+
+    test("authenticates before validation and supports GET and HEAD only", async () => {
+      expect((await fetch(generatedUrl())).status).toBe(401);
+      expect((await fetch(`${base}/api/generated-image`, { method: "HEAD" })).status).toBe(401);
+      const response = await generated({}, "POST");
+      expect(response.status).toBe(405);
+      expect(response.headers.get("allow")).toBe("GET, HEAD");
+    });
+
+    test("rejects paths, ambiguous identities, and malformed offsets", async () => {
+      for (const params of [
+        { dir: "" }, { dir: "." }, { dir: ".." }, { dir: "../sessions/project" }, { dir: "C:\\project" },
+        { file: "../project/saved.jsonl" }, { file: "..\\project\\saved.jsonl" }, { file: "saved.txt" },
+        { file: "saved.jsonl:stream.jsonl" }, { file: "saved\0.jsonl" },
+        { name: `generated-images/${name}` }, { name: `..\\${name}` }, { name: "ig_.png" },
+        { name: "ig_live.svg" }, { name: "ig_live.PNG" }, { name: "pixel.png" },
+        { path: path.join(firstCwd, "pixel.png") }, { cwd: firstCwd }, { sessionId: firstId },
+        ...["", "0", "-1", "1.5", "1e2", "9007199254740992"].map(offset => ({ offset })),
+      ]) {
+        expect((await generated(params)).status).toBe(400);
+      }
+      const url = generatedUrl();
+      url.searchParams.append("name", name);
+      expect((await fetch(url, { headers: { authorization } })).status).toBe(400);
+    });
+
+    test("requires the exact native text block at the requested assistant line", async () => {
+      const file = "ownership.jsonl";
+      let data = JSON.stringify({ type: "session", id: "ownership", cwd }) + "\n";
+      const denied: number[] = [];
+      for (const record of [
+        entry(marker, "user"), entry(marker, "toolResult"), entry(marker, "assistant", "toolCall"),
+        { ...entry(marker), type: "custom" }, entry(`Example:\n${marker}`), entry(`\`\`\`\n${marker}\n\`\`\``),
+        entry(`${marker} extra`), entry(`${marker}\nSome prose`), entry(marker.replace("live", "LIVE")),
+        entry(marker.replace("\\", "\\\\")), entry(marker.replace("\\", "/other/")), entry(marker.replace("\\", "/../")),
+      ]) {
+        denied.push(Buffer.byteLength(data));
+        data += JSON.stringify(record) + "\n";
+      }
+      data += " ";
+      denied.push(Buffer.byteLength(data)); // A parseable suffix is not a record boundary.
+      data += JSON.stringify(entry(marker)) + "\n";
+      denied.push(Buffer.byteLength(data));
+      await writeFile(path.join(project, file), data);
+      for (const offset of denied) {
+        expect((await generated({ file, offset: String(offset) })).status).toBe(403);
+      }
+      await writeFile(path.join(cwd, "generated-images/ig_other.png"), binary);
+      expect((await generated({ name: "ig_other.png" }, "HEAD")).status).toBe(403);
+    });
+
+    test("requires a local header and bounded, complete records", async () => {
+      const file = "invalid.jsonl";
+      for (const header of [
+        { type: "message", cwd }, { type: "session" }, { type: "session", cwd: "." },
+        { type: "session", cwd: "\\\\server\\share" }, { type: "session", cwd: "//server/share" },
+        { type: "session", cwd, padding: "x".repeat(65536) },
+      ]) {
+        const prefix = JSON.stringify(header) + "\n";
+        await writeFile(path.join(project, file), prefix + JSON.stringify(entry(marker)));
+        const response = await generated({ file, offset: String(Buffer.byteLength(prefix)) });
+        expect(response.status).toBe(403);
+        expect(await response.text()).not.toContain("saved workspace");
+      }
+      const prefix = JSON.stringify({ type: "session", cwd }) + "\n";
+      await writeFile(path.join(project, file), prefix + JSON.stringify({ ...entry(marker), padding: "x".repeat(1024 * 1024) }));
+      expect((await generated({ file, offset: String(Buffer.byteLength(prefix)) })).status).toBe(403);
+    });
+
+    test("rejects escaping session and image links and non-files", async () => {
+      const file = "links.jsonl";
+      const header = JSON.stringify({ type: "session", id: "links", cwd: secondCwd }) + "\n";
+      const params = { file, offset: String(Buffer.byteLength(header)) };
+      const contents = header + JSON.stringify(entry(marker));
+      await writeFile(path.join(project, file), contents);
+      await writeFile(path.join(firstCwd, file), contents);
+      await writeFile(path.join(firstCwd, name), binary);
+      await symlink(firstCwd, path.join(project, "../outside"), "junction");
+      const directory = path.join(secondCwd, "generated-images");
+      await symlink(firstCwd, directory, "junction");
+      expect((await generated(params)).status).toBe(403);
+      await rm(directory);
+      await mkdir(directory);
+      expect((await generated(params)).status).toBe(404);
+      const target = path.join(directory, name);
+      await mkdir(target);
+      expect((await generated(params)).status).toBe(403);
+      await rm(target, { recursive: true });
+      await symlink(path.join(firstCwd, name), target, "file");
+      expect((await generated(params)).status).toBe(403);
+      await rm(target);
+      await writeFile(target, image);
+      expect((await generated({ ...params, dir: "outside" })).status).toBe(403);
+    });
   });
 });

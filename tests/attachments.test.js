@@ -6,6 +6,8 @@ describe('chat attachments in the real browser renderer', () => {
   let slowStarted;
   let releaseSlow;
   const requests = [];
+  const generatedRequests = [];
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAADAAAAAYCAIAAAAzn+mLAAAAMklEQVR4nO3OQQ0AMAgEMAyhES9TOhccjyYV0Oo3p1R8ICQkJJQeCAkJCaUHQkJCvRv6pzDfTA2O4ucAAAAASUVORK5CYII=';
   const evaluate = script => view.evaluate(`(${script.toString()})()`);
 
   beforeAll(() => {
@@ -15,9 +17,18 @@ describe('chat attachments in the real browser renderer', () => {
       async fetch(request) {
         const url = new URL(request.url);
         const pathname = url.pathname;
+        if (pathname === '/api/generated-image') {
+          generatedRequests.push({ method: request.method, ...Object.fromEntries(url.searchParams) });
+          return new Response(request.method === 'HEAD' ? null : Uint8Array.fromBase64(png), {
+            headers: { 'Content-Type': 'image/png' },
+          });
+        }
         if (pathname === '/api/file') {
           const path = url.searchParams.get('path');
           requests.push({ method: request.method, path, sessionId: url.searchParams.get('sessionId') });
+          if (path === 'generated-images/ig_live.png') {
+            return new Response(Uint8Array.fromBase64(png), { headers: { 'Content-Type': 'image/png' } });
+          }
           if (path === './slow.txt') {
             slowStarted?.();
             await new Promise(resolve => { releaseSlow = resolve; });
@@ -46,6 +57,7 @@ describe('chat attachments in the real browser renderer', () => {
 
   beforeEach(async () => {
     requests.length = 0;
+    generatedRequests.length = 0;
     await view.navigate(server.url.href);
     await evaluate(async () => {
       const { MessageRenderer } = await import('/message-renderer.js');
@@ -165,6 +177,172 @@ describe('chat attachments in the real browser renderer', () => {
         images: row.querySelectorAll('.attachment-thumbnail').length };
     });
     expect(result).toEqual({ connected: true, grouped: false, images: 1 });
+  });
+
+  test.each([1000, 390, 320])('native generated-image history keeps its saved byte owner and fits at %ipx', async width => {
+    await view.cdp('Emulation.setDeviceMetricsOverride', {
+      width, height: 800, deviceScaleFactor: 1, mobile: false,
+    });
+    try {
+      const result = await evaluate(async () => {
+        messages.getSessionId = () => innerWidth === 1000 ? null : 'ready-live-session';
+        const source = 'Generated image: generated-images\\ig_live.png\r\nRevised prompt: [Example](./private.txt)\r\nSecond line';
+        const row = messages.renderAssistantMessage({
+          content: [{ type: 'text', text: source }, { type: 'text', text: '**Diagram.**' }],
+          history: { sessionFile: 'C:\\sessions\\project & work\\saved.jsonl', offset: 123 },
+        }, false, true);
+        const thumbnail = row.querySelector('.attachment-thumbnail');
+        const image = thumbnail?.querySelector('img');
+        await image?.decode();
+        const card = thumbnail?.getBoundingClientRect();
+        const content = row.querySelector('.message-content');
+        const text = content.querySelector('strong');
+        messages.getSessionId = () => 'unrelated-live-session';
+        thumbnail?.click();
+        const dialog = document.querySelector('.attachment-viewer');
+        const dialogImage = dialog?.querySelector('img');
+        await dialogImage?.decode();
+        const modal = dialog?.getBoundingClientRect();
+        let copied;
+        Object.defineProperty(navigator, 'clipboard', { value: { writeText: async value => { copied = value; } } });
+        row.querySelector('.message-copy-btn').click();
+        return {
+          preview: image?.getAttribute('src'),
+          modal: dialog?.matches(':modal'),
+          dialogPreview: dialogImage?.getAttribute('src'),
+          download: dialog?.querySelector('a[download]').getAttribute('href'),
+          name: dialog?.querySelector('a[download]').download,
+          text: content.textContent,
+          markdown: text?.textContent,
+          rowLinks: row.querySelectorAll('a').length,
+          copyPreserved: copied === `${source}\n**Diagram.**`,
+          thumbnailFits: card && card.left >= 0 && card.right <= innerWidth &&
+            card.bottom <= text.getBoundingClientRect().top && content.scrollWidth <= content.clientWidth,
+          dialogFits: modal && modal.left >= 0 && modal.right <= innerWidth && dialog.scrollWidth <= dialog.clientWidth,
+        };
+      });
+      const preview = '/api/generated-image?dir=project+%26+work&file=saved.jsonl&offset=123&name=ig_live.png';
+      expect(result).toEqual({ preview, modal: true, dialogPreview: preview, download: `${preview}&download=1`,
+        name: 'ig_live.png', text: 'Diagram.', markdown: 'Diagram.', rowLinks: 0, copyPreserved: true,
+        thumbnailFits: true, dialogFits: true });
+      expect(requests).toEqual([]);
+      expect(generatedRequests.length).toBeGreaterThan(0);
+      for (const request of generatedRequests) {
+        expect(request).toEqual({ method: 'GET', dir: 'project & work', file: 'saved.jsonl', offset: '123', name: 'ig_live.png' });
+      }
+    } finally {
+      await view.cdp('Emulation.clearDeviceMetricsOverride');
+    }
+  });
+
+  test('native generated-image streaming finalization uses the exact live runtime and keeps the answer', async () => {
+    const result = await evaluate(async () => {
+      const row = messages.renderAssistantMessage({ content: '' }, true);
+      const content = [
+        { type: 'text', text: 'Generated image: generated-images/ig_live.png\nRevised prompt: Example' },
+        { type: 'text', text: 'Diagram.' },
+      ];
+      messages.updateStreamingMessage(row, content.map(block => block.text).join('\n'));
+      const before = row.querySelectorAll('.attachment-thumbnail').length;
+      messages.finalizeStreamingMessage(row, null, '', [...content, content[0]]);
+      const thumbnail = row.querySelector('.attachment-thumbnail');
+      const image = thumbnail?.querySelector('img');
+      await image?.decode();
+      const preview = image?.getAttribute('src');
+      messages.getSessionId = () => 'session-two';
+      thumbnail?.click();
+      await document.querySelector('.attachment-viewer img')?.decode();
+      const download = document.querySelector('.attachment-viewer a[download]');
+      return { before, preview, download: download?.getAttribute('href'), name: download?.download,
+        cards: row.querySelectorAll('.attachment-thumbnail').length,
+        text: row.querySelector('.message-content').textContent,
+        inlineDownloads: row.querySelectorAll('a[download]').length };
+    });
+    const preview = '/api/file?sessionId=session-one&path=generated-images%2Fig_live.png';
+    expect(result).toEqual({ before: 0, preview, download: `${preview}&download=1`, name: 'ig_live.png',
+      cards: 1, text: 'Diagram.', inlineDownloads: 0 });
+    expect(generatedRequests).toEqual([]);
+    expect(requests).toContainEqual({ method: 'GET', path: 'generated-images/ig_live.png', sessionId: 'session-one' });
+  });
+
+  test('native generated-image matching rejects other roles, prose, fences, and unsafe marker shapes', async () => {
+    const result = await evaluate(() => {
+      const marker = 'Generated image: generated-images/ig_rejected.png';
+      const bad = [
+        `Before ${marker}`,
+        `Comment\n${marker}`,
+        `\`\`\`text\n${marker}\n\`\`\``,
+        `${marker} more prose`,
+        `${marker}\nNot a revised prompt.`,
+        `${marker}\n`,
+        `${marker}\nRevised prompt: `,
+        `${marker}\r\nRevised prompt: `,
+        [marker],
+        'Generated image: generated-images/../ig_rejected.png',
+        'Generated image: generated-images/extra/ig_rejected.png',
+        'Generated image: generated-images//ig_rejected.png',
+        'Generated image: generated-images/ig_rejected.gif',
+        'Generated image: generated-images/ig_rejected.PNG',
+        'generated image: generated-images/ig_rejected.png',
+      ];
+      for (const text of bad) messages.renderAssistantMessage({ content: [{ type: 'text', text }] });
+      messages.renderAssistantMessage({ content: marker });
+      messages.renderUserMessage({ content: marker });
+      tools.createToolCard({ toolCallId: 'generated-text', toolName: 'image', args: {} });
+      tools.finalizeToolCard('generated-text', { content: [{ type: 'text', text: marker }] }, false);
+      return { cards: container.querySelectorAll('.attachment-thumbnail').length,
+        fence: container.querySelector('pre code')?.textContent };
+    });
+    expect(result).toEqual({ cards: 0, fence: 'Generated image: generated-images/ig_rejected.png' });
+    expect(requests).toEqual([]);
+    expect(generatedRequests).toEqual([]);
+  });
+
+  test('native generated-image rendering skips malformed text without changing raw string copy', async () => {
+    const result = await evaluate(() => {
+      const text = '**Keep this answer.**';
+      const row = messages.renderAssistantMessage({ content: [
+        { type: 'text', text: 42 },
+        { type: 'text', text: {} },
+        { type: 'text', text },
+      ] });
+      let copied;
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: async value => { copied = value; } } });
+      row.querySelector('.message-copy-btn').click();
+      return { markdown: row.querySelector('.message-content').textContent, copied };
+    });
+    expect(result).toEqual({ markdown: 'Keep this answer.', copied: '**Keep this answer.**' });
+  });
+
+  test('native generated-image cold history rejects unusable file owners and offsets', async () => {
+    const result = await evaluate(() => {
+      messages.getSessionId = () => null;
+      const content = [{ type: 'text', text: 'Generated image: generated-images/ig_live.png' }];
+      const invalid = [
+        { sessionFile: 'saved.jsonl', offset: 123 },
+        { sessionFile: 'project/saved.jsonl', offset: 0 },
+        { sessionFile: 'project/saved.jsonl', offset: null },
+        { sessionFile: 'project/saved.jsonl', offset: -1 },
+        { sessionFile: 'project/saved.jsonl', offset: 1.5 },
+        { sessionFile: 'project/saved.jsonl', offset: '0' },
+        { sessionFile: 'project/saved.jsonl', offset: Number.MAX_SAFE_INTEGER + 1 },
+        { sessionFile: 'C:\\sessions\\project:other\\saved.jsonl', offset: 123 },
+        { sessionFile: 'C:\\sessions\\project\\saved:other.jsonl', offset: 123 },
+        { sessionFile: 'project./saved.jsonl', offset: 123 },
+        { sessionFile: 'project /saved.jsonl', offset: 123 },
+        { sessionFile: 'project?/saved.jsonl', offset: 123 },
+        { sessionFile: 'project/saved\x1f.jsonl', offset: 123 },
+        { sessionFile: 'project/.jsonl', offset: 123 },
+      ];
+      return invalid.map(history => {
+        const row = messages.renderAssistantMessage({ content, history }, false, true);
+        return { name: row.querySelector('.attachment-status')?.textContent,
+          actionable: !!row.querySelector('img, a, .attachment-thumbnail') };
+      });
+    });
+    expect(result).toEqual(Array(14).fill({ name: 'ig_live.png', actionable: false }));
+    expect(requests).toEqual([]);
+    expect(generatedRequests).toEqual([]);
   });
 
   test.each([1000, 390, 320])('photos stay in compact natural-ratio cards inside the message at %ipx', async width => {

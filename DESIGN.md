@@ -78,6 +78,10 @@ The input bubble and textarea may shrink at narrow widths so Send remains visibl
 File chips keep their existing compact shape and filename behavior.
 Add no card entrance or scale animation.
 Chat shows only the image preview or a 44px file button, never a Download action.
+Native assistant `Generated image:` results use the same image viewer. Keep the
+answer visible and preserve the raw message for Copy. For a saved result, bind
+the image to its session file and message byte offset, even before the session
+connects. Do not grant access to other files through a saved session ID.
 Clicking opens a native modal with filename, Download and Close controls.
 Images are enlarged without cropping. Files show size and safe text/image/PDF
 previews; unsupported or oversized text files show details and download instead.

@@ -4,7 +4,28 @@
 
 import { renderMarkdown, renderUserMarkdown } from './markdown.js';
 import { appendActivity } from './activity-group.js';
-import { appendAttachments } from './attachments.js';
+import { appendAttachments, appendGeneratedImages } from './attachments.js';
+
+const generatedImageMarker = /^Generated image: generated-images[/\\](ig_[A-Za-z0-9_-]+\.(?:png|jpeg|jpg|webp))(?:\r?\nRevised prompt: .+)?$/s;
+
+function assistantText(content) {
+  const textParts = [];
+  const markdownParts = [];
+  const generatedImages = new Set();
+  if (typeof content === 'string') {
+    textParts.push(content);
+    markdownParts.push(content);
+  } else if (Array.isArray(content)) {
+    for (const block of content) {
+      if (block.type !== 'text' || typeof block.text !== 'string') continue;
+      textParts.push(block.text);
+      const name = generatedImageMarker.exec(block.text)?.[1];
+      if (name) generatedImages.add(name);
+      else markdownParts.push(block.text);
+    }
+  }
+  return { rawText: textParts.join('\n'), markdownParts, generatedImages };
+}
 
 export class MessageRenderer {
   constructor(container, requestScroll, getSessionId = () => null) {
@@ -84,21 +105,10 @@ export class MessageRenderer {
     div.dataset.messageId = message.id || 'streaming';
     if (message.entryId) div.dataset.entryId = message.entryId;
 
-    const textParts = [];
-    const thinkingParts = [];
+    const blocks = Array.isArray(message.content) ? message.content : [];
+    const { rawText, markdownParts, generatedImages } = assistantText(message.content);
+    const thinkingParts = blocks.filter(block => block.type === 'thinking').map(block => block.thinking);
     let usageHtml = '';
-
-    if (typeof message.content === 'string') {
-      textParts.push(message.content);
-    } else if (Array.isArray(message.content)) {
-      for (const block of message.content) {
-        if (block.type === 'text') {
-          textParts.push(block.text);
-        } else if (block.type === 'thinking') {
-          thinkingParts.push(block.thinking);
-        }
-      }
-    }
 
     // Usage/cost info
     if (message.usage && message.usage.cost) {
@@ -108,8 +118,7 @@ export class MessageRenderer {
       }
     }
 
-    const rawText = textParts.join('\n');
-    const contentHtml = isStreaming ? '' : textParts.map(renderMarkdown).join('');
+    const contentHtml = isStreaming ? '' : markdownParts.map(renderMarkdown).join('');
     const streamingClass = isStreaming ? ' streaming' : '';
 
     div.innerHTML = `
@@ -122,7 +131,9 @@ export class MessageRenderer {
     if (isStreaming) {
       content.textContent = rawText;
     } else {
-      appendAttachments(content, Array.isArray(message.content) ? message.content : [], this.getSessionId());
+      const sessionId = this.getSessionId();
+      appendAttachments(content, blocks, sessionId);
+      appendGeneratedImages(content, generatedImages, sessionId, isHistory ? message.history : null);
       this._setupCopyBtn(div, rawText);
     }
     div.hidden = !rawText.trim() && !div.querySelector('.chat-attachment');
@@ -177,7 +188,9 @@ export class MessageRenderer {
 
   finalizeStreamingMessage(messageElement, usage = null, thinking = '', blocks = []) {
     const contentDiv = messageElement.querySelector('.message-content');
-    const rawText = contentDiv?.textContent ?? '';
+    const text = assistantText(blocks);
+    const hasGeneratedImages = text.generatedImages.size > 0;
+    const rawText = hasGeneratedImages ? text.rawText : (contentDiv?.textContent ?? '');
     if (contentDiv) {
       contentDiv.classList.remove('streaming');
       if (thinking) this._updateThinking(messageElement, thinking);
@@ -188,8 +201,10 @@ export class MessageRenderer {
         return;
       }
       messageElement.hidden = false;
-      contentDiv.innerHTML = renderMarkdown(rawText);
-      appendAttachments(contentDiv, blocks, this.getSessionId());
+      contentDiv.innerHTML = renderMarkdown(hasGeneratedImages ? text.markdownParts.join('\n') : rawText);
+      const sessionId = this.getSessionId();
+      appendAttachments(contentDiv, blocks, sessionId);
+      appendGeneratedImages(contentDiv, text.generatedImages, sessionId);
       // Render math after markdown is applied
       this._renderMath(contentDiv);
     }
