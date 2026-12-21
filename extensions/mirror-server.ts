@@ -31,7 +31,8 @@ import { generatedImageRequest, resolveGeneratedImage } from "./generated-image"
 import { prepareDeletion, SessionDeleteError } from "./session-deletion";
 import { WorkerOwnership, workerLaunchPolicy } from "./worker-ownership";
 import { observeAgents } from "./agents-state";
-import { CONVERSATION_VIEW, conversationSnapshot, readConversationPage } from "./conversation-history";
+import { CONVERSATION_VIEW, conversationPage, conversationSnapshot, readConversationPage } from "./conversation-history";
+import { lifecycleState, persistedPage, sessionProjection } from "./session-projection";
 import { ToolAuthority, ToolDetailsError, canonicalSession, detailPayload, ownerRef,
   parseDetailInput, projectTools, toolSummary, type ToolDescriptor } from "./tool-details";
 
@@ -584,28 +585,7 @@ export default function (pi: ExtensionAPI) {
     return { pendingQuestions, questionControl: { supported: control !== null } };
   }
 
-  function lifecycleState(entries: readonly unknown[], sessionId: string) {
-    let lifecycleWaiting = false;
-    let continuationState: Snapshot["continuationState"] = null;
-    for (let index = entries.length - 1; index >= 0; index--) {
-      const entry = entries[index];
-      if (!isObject(entry) || entry.type !== "custom" || entry.customType !== "session-lifecycle" ||
-          !isObject(entry.data) || entry.data.sessionId !== sessionId) continue;
-      const human = isObject(entry.data.waitingOn) ? entry.data.waitingOn.human : undefined;
-      const kinds = Array.isArray(human) ? human.map(reason => isObject(reason) ? reason.kind : null) : [];
-      const input = kinds.includes("question") || kinds.includes("approval");
-      const nonInput = kinds.length > 0 && kinds.every(kind =>
-        kind === "goal_blocked" || kind === "goal_paused" || kind === "interrupted_run" || kind === "stalled");
-      lifecycleWaiting = input || (entry.data.state === "waiting_human" && !nonInput);
-      if (entry.data.state === "waiting_human" || entry.data.state === "paused" || entry.data.state === "held") {
-        continuationState = kinds.includes("goal_blocked") ? "blocked" :
-          kinds.includes("interrupted_run") ? "interrupted" :
-          kinds.includes("stalled") ? "stalled" : kinds.includes("goal_paused") ? "paused" : null;
-      }
-      break;
-    }
-    return { lifecycleWaiting, continuationState };
-  }
+  const projectSession = sessionProjection();
 
   function questionState(ctx: ExtensionContext, lifecycle: ReturnType<typeof lifecycleState>) {
     const state = pendingQuestionState();
@@ -705,7 +685,7 @@ export default function (pi: ExtensionAPI) {
           void retireMissingWorker(session).catch(reportWorkerCleanup);
           return;
         }
-        const snapshot = parseSnapshot(await requestSession(session, { type: "mirror_sync_request" }));
+        const snapshot = parseSnapshot(await requestSession(session, { type: "mirror_sync_request", statusOnly: true }));
         if (session.snapshot.epoch !== ownerEpoch || snapshot.epoch !== ownerEpoch) return;
         if (snapshot.seq >= session.snapshot.seq) session.snapshot = snapshot;
       } catch (error: unknown) {
@@ -1196,7 +1176,14 @@ export default function (pi: ExtensionAPI) {
           runtime.sessions.delete(key);
         }
       });
-      const timer = runtime.scope.runInAsyncScope(() => setTimeout(() => fail(`Chat startup timed out. ${diagnostics}`), 30000));
+      // Restoring a disk-backed history includes host startup before Tau can register.
+      const startupMs = sessionFile ? 90_000 : 30_000;
+      const timer = runtime.scope.runInAsyncScope(() => setTimeout(() => {
+        const detail = diagnostics.split(/\r?\n/).filter(line =>
+          !line.startsWith("child reaper unavailable under Bun on win32:") &&
+          !line.startsWith("thread wake: the device service answered no delivery connection:")).join("\n").trim();
+        fail(`Chat startup timed out. No session registered within ${startupMs / 1000}s.${detail ? ` ${detail}` : ""}`);
+      }, startupMs));
       child.once("error", onError);
       void ownershipReady.catch(onError);
     });
@@ -1306,13 +1293,15 @@ export default function (pi: ExtensionAPI) {
     if (delta && liveMetadata?.sessionId === owner.sessionId && liveMetadata.file === owner.file) {
       return liveMetadata.value;
     }
-    const entries = ctx.sessionManager.getEntries();
-    return mapRead(entries, saved => {
+    const projection = projectSession(ctx.sessionManager, owner.sessionId);
+    const state = projection ? projection.then(value => value.lifecycle) :
+      mapRead(ctx.sessionManager.getEntries(), entries => lifecycleState(entries, owner.sessionId));
+    return mapRead(state, lifecycle => {
       owner.check();
       return mapRead(pi.getSessionName(), sessionName => {
         owner.check();
-        const value = { sessionName, lifecycle: lifecycleState(saved, owner.sessionId) };
-        if (pendingRead(entries)) liveMetadata = { sessionId: owner.sessionId, file: owner.file, value };
+        const value = { sessionName, lifecycle };
+        if (pendingRead(state)) liveMetadata = { sessionId: owner.sessionId, file: owner.file, value };
         return value;
       });
     });
@@ -2171,6 +2160,16 @@ export default function (pi: ExtensionAPI) {
           }
           if (ctx) {
             const owner = currentSession(ctx);
+            if (command.statusOnly === true) {
+              const status = await inPublicationOrder(() => mapRead(readLiveMetadata(ctx, owner), metadata => {
+                owner.check();
+                return { type: "mirror_sync", sessionFile: owner.file, cwd: ctx.cwd, epoch, seq,
+                  entries: [], ...statusFor(ctx, metadata) };
+              }));
+              owner.check();
+              sendTo(ws, status);
+              break;
+            }
             const file = await fs.promises.open(owner.file, "r");
             try {
               const conversation = command.view === CONVERSATION_VIEW;
@@ -2184,7 +2183,12 @@ export default function (pi: ExtensionAPI) {
                     // may yield; reject rather than mix entries with a moving extent.
                     const source = fileSource(file);
                     checkHistoryPath(owner.file, source);
-                    return mapRead(ctx.sessionManager.getEntries(), entries => {
+                    const projection = conversation && !recentMessages.length
+                      ? projectSession(ctx.sessionManager, owner.sessionId) : undefined;
+                    const read = projection
+                      ? projection.then(value => persistedPage(file, value, id => ctx.sessionManager.getEntry(id)))
+                      : undefined;
+                    return mapRead(read, tail => mapRead(tail?.entries ?? ctx.sessionManager.getEntries(), entries => {
                       owner.check();
                       if (fileSource(file).endByte !== source.endByte) {
                         throw new HistoryCursorError("Saved history is changing. Retry preparing the session.", 409);
@@ -2192,21 +2196,22 @@ export default function (pi: ExtensionAPI) {
                       checkHistoryPath(owner.file, source);
                       const saved = { source, entries: [...entries] };
                       const captured: unknown[] = [];
-                      const metadata = { sessionName, lifecycle: lifecycleState(saved.entries, owner.sessionId) };
+                      const metadata = { sessionName, lifecycle: tail?.lifecycle ?? lifecycleState(entries, owner.sessionId) };
                       const snapshot = buildStateSnapshot(ctx, saved.entries, todoState, metadata, captured);
                       const tools = conversation ? liveSummaryPage() : null;
                       const projectedStream = conversation ? projectTools(snapshot.streamingMessage, liveSummary) : null;
                       const liveTools = new Map(conversation ? [...toolExecutions].map(([id, tool]) =>
                         [id, { ...tool, revision: toolRevisions.get(id) ?? 0 }] as const) : []);
-                      return { saved, captured, snapshot, tools, projectedStream, liveTools };
-                    });
+                      return { saved, captured, snapshot, tools, projectedStream, liveTools, tail };
+                    }));
                   });
                 });
               });
-              const { saved, captured, snapshot, tools, projectedStream, liveTools } =
+              const { saved, captured, snapshot, tools, projectedStream, liveTools, tail } =
                 pendingRead(capture) ? await capture : capture;
               if (tools) {
-                const page = await conversationSnapshot({ file, filePath: owner.file, saved, captured,
+                const page = tail ? await conversationPage({ file, filePath: owner.file, ...tail, epoch, liveTools })
+                  : await conversationSnapshot({ file, filePath: owner.file, saved, captured,
                   epoch, liveTools, transientKey(entry, ordinal) {
                     const identity = isObject(entry) && isObject(entry.message) ? entry.message : entry;
                     if (!isObject(identity)) return `${epoch}:${ordinal}`;
