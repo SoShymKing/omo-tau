@@ -33,6 +33,7 @@ import { WorkerOwnership, workerLaunchPolicy } from "./worker-ownership";
 import { observeAgents } from "./agents-state";
 import { CONVERSATION_VIEW, conversationPage, conversationSnapshot, readConversationPage } from "./conversation-history";
 import { lifecycleState, persistedPage, sessionProjection } from "./session-projection";
+import { SessionListIndex, userInputTimestamp } from "./session-list";
 import { ToolAuthority, ToolDetailsError, canonicalSession, detailPayload, ownerRef,
   parseDetailInput, projectTools, toolSummary, type ToolDescriptor } from "./tool-details";
 
@@ -2989,12 +2990,14 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
     }
   }
 
+  const sessionList = new SessionListIndex();
   async function serveSessionsList(res: http.ServerResponse) {
     try {
       const live = [...runtime.sessions.values()].map(sessionDescriptor).filter(instance => instance.sessionFile &&
         path.dirname(path.dirname(instance.sessionFile)) === path.resolve(SESSIONS_DIR));
       const tmuxFiles = getTmuxSessionFiles();
-      const readline = await import("node:readline");
+      const liveFiles = new Set(live.map(instance => instance.sessionFile));
+      const listed = new Set<string>();
       const dirEntries = fs.existsSync(SESSIONS_DIR)
         ? fs.readdirSync(SESSIONS_DIR, { withFileTypes: true }) : [];
       const projects: any[] = [];
@@ -3011,11 +3014,11 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
         for (const file of files) {
           try {
             const filePath = path.join(projectDir, file);
-            const parsed = await parseSessionFile(filePath, readline, live.some(instance => instance.sessionFile === filePath));
+            listed.add(filePath);
+            const parsed = await sessionList.lookup(filePath, liveFiles.has(filePath));
             if (parsed) {
-              const stat = fs.statSync(filePath);
               const isTmux = tmuxFiles.has(filePath);
-              sessions.push({ ...parsed, file, filePath, mtime: stat.mtimeMs, ...(isTmux && { tmux: true }) });
+              sessions.push({ ...parsed, file, filePath, ...(isTmux && { tmux: true }) });
             }
           } catch { /* skip */ }
         }
@@ -3027,6 +3030,7 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
         }
       }
 
+      sessionList.retain(listed);
       for (const instance of live) {
         const dirName = path.basename(path.dirname(instance.sessionFile));
         let project = projects.find(project => project.dirName === dirName);
@@ -3098,71 +3102,6 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
     }
   }
 
-  // ═══════════════════════════════════════
-  // Read latest session metadata
-  // ═══════════════════════════════════════
-  function userInputTimestamp(entry: JsonObject): number | undefined {
-    if (entry.type !== "message" || !isObject(entry.message) || entry.message.role !== "user") return;
-    for (const value of [entry.message.timestamp, entry.timestamp]) {
-      const time = typeof value === "number" ? new Date(value).getTime()
-        : typeof value === "string" && value.trim() ? Date.parse(value) : NaN;
-      if (Number.isFinite(time)) return time;
-    }
-  }
-
-  async function parseSessionFile(filePath: string, readline: any, includeEmpty = false) {
-    const stream = fs.createReadStream(filePath, { encoding: "utf8" });
-    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-
-    let header: any = null;
-    let firstMessage: string | null = null;
-    let sessionName: string | null = null;
-    let userMessageCount = 0;
-    let lastUserInputAt: number | undefined;
-    let hasAssistantReply = false;
-    let lineCount = 0;
-
-    for await (const line of rl) {
-      if (!line.trim()) continue;
-      lineCount++;
-
-      try {
-        const entry = JSON.parse(line);
-        if (entry.type === "session") header = entry;
-        else if (entry.type === "session_info") sessionName = entry.name?.trim() || null;
-        else if (entry.type === "message" && entry.message?.role === "assistant") hasAssistantReply = true;
-        else if (entry.type === "message" && entry.message?.role === "user") {
-          userMessageCount++;
-          const inputTime = userInputTimestamp(entry);
-          if (inputTime !== undefined) lastUserInputAt = Math.max(lastUserInputAt ?? inputTime, inputTime);
-          if (!firstMessage) {
-            const content = entry.message.content;
-            if (typeof content === "string") firstMessage = content.substring(0, 120);
-            else if (Array.isArray(content)) {
-              const tb = content.find((b: any) => b.type === "text");
-              if (tb) firstMessage = tb.text.substring(0, 120);
-            }
-          }
-        }
-      } catch { /* skip */ }
-    }
-
-    rl.close();
-    stream.destroy();
-
-    if (!header?.id) return null;
-    if (!includeEmpty && userMessageCount <= 1 && lineCount <= 8 &&
-        !(userMessageCount > 0 && hasAssistantReply)) return null;
-
-    return {
-      id: header.id,
-      timestamp: header.timestamp || "",
-      lastUserInputAt,
-      name: sessionName,
-      firstMessage,
-      cwd: header.cwd || null,
-    };
-  }
 
   // ═══════════════════════════════════════
   // File browser

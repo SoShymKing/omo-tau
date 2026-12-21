@@ -104,6 +104,7 @@ let heldSnapshot;
 let snapshotPhase;
 let releaseSnapshot;
 const openFile = fs.open;
+let listBytes = 0;
 fs.open = async function (target, ...args) {
   const hold = async () => {
     if (!heldSnapshot || target !== file) return;
@@ -116,6 +117,14 @@ fs.open = async function (target, ...args) {
   };
   if (snapshotPhase !== 'read') await hold();
   const handle = await openFile.call(this, target, ...args);
+  if (target === process.env.QA_LIST_FILE) {
+    const read = handle.read.bind(handle);
+    handle.read = async (...readArgs) => {
+      const result = await read(...readArgs);
+      listBytes += result.bytesRead;
+      return result;
+    };
+  }
   if (snapshotPhase === 'read' && heldSnapshot && target === file) {
     const read = handle.read.bind(handle);
     handle.read = async (...readArgs) => {
@@ -270,6 +279,11 @@ extension(api);
 const input = createInterface({ input: process.stdin });
 input.on('line', async line => {
   const event = JSON.parse(line);
+  if (event.type === 'qa_list_bytes') {
+    console.log(`QA_LIST_BYTES ${listBytes}`);
+    listBytes = 0;
+    return;
+  }
   if (event.type === 'qa_history_counts') {
     console.log(`QA_HISTORY ${wholeReads} ${foldedEntries}`);
     return;
