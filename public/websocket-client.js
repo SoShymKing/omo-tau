@@ -198,9 +198,10 @@ export class WebSocketClient extends EventTarget {
     this.rejectSelection(new DOMException('A newer session selection replaced this one', 'AbortError'));
     const id = this.nextRequestId();
     return new Promise((resolve, reject) => {
+      // A cold selection waits for saved-worker startup (90s), then sync (30s).
       const timeout = setTimeout(() => {
         this.rejectSelection(new Error('Session selection timed out'));
-      }, 30000);
+      }, 125_000);
       this.pendingSelection = { id, sessionFile, resolve, reject, timeout };
       this.ws.send(JSON.stringify({ type: 'select_session', id, sessionFile, ...(view ? { view } : {}) }));
     });

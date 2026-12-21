@@ -45,6 +45,9 @@ if (sessionArg === -1 && process.argv.includes('--session-dir')) {
 let records = readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line));
 let header = records.shift();
 const asyncSessionReads = process.env.QA_ASYNC_SESSION_READS === '1';
+const folds = new Map();
+let wholeReads = 0;
+let foldedEntries = 0;
 let armedSessionRead;
 let releaseSessionRead;
 function sessionRead(kind, value) {
@@ -101,6 +104,7 @@ let heldSnapshot;
 let snapshotPhase;
 let releaseSnapshot;
 const openFile = fs.open;
+let listBytes = 0;
 fs.open = async function (target, ...args) {
   const hold = async () => {
     if (!heldSnapshot || target !== file) return;
@@ -113,6 +117,14 @@ fs.open = async function (target, ...args) {
   };
   if (snapshotPhase !== 'read') await hold();
   const handle = await openFile.call(this, target, ...args);
+  if (target === process.env.QA_LIST_FILE) {
+    const read = handle.read.bind(handle);
+    handle.read = async (...readArgs) => {
+      const result = await read(...readArgs);
+      listBytes += result.bytesRead;
+      return result;
+    };
+  }
   if (snapshotPhase === 'read' && heldSnapshot && target === file) {
     const read = handle.read.bind(handle);
     handle.read = async (...readArgs) => {
@@ -126,6 +138,7 @@ let compactionController;
 const deadlines = new Map();
 const agentDeadlines = new Map();
 const authenticationDeadlines = new Map();
+const restoreDeadlines = new Map();
 const schedule = globalThis.setTimeout;
 const cancel = globalThis.clearTimeout;
 let wireProbe = null;
@@ -141,16 +154,19 @@ Socket.prototype.write = function (chunk, ...args) {
 if (process.env.QA_CONTROL_CLOCK === '1') {
   globalThis.setTimeout = (callback, delay, ...args) => {
     const timer = schedule(() => {
+      restoreDeadlines.delete(timer);
       agentDeadlines.delete(timer);
       authenticationDeadlines.delete(timer);
       callback(...args);
     }, delay);
     if (delay === 30000) deadlines.set(timer, () => callback(...args));
+    if (delay === 90000) restoreDeadlines.set(timer, () => callback(...args));
     if (delay === 250) agentDeadlines.set(timer, () => callback(...args));
     if (delay === 10000) authenticationDeadlines.set(timer, () => callback(...args));
     return timer;
   };
   globalThis.clearTimeout = timer => {
+    restoreDeadlines.delete(timer);
     deadlines.delete(timer);
     agentDeadlines.delete(timer);
     authenticationDeadlines.delete(timer);
@@ -162,7 +178,22 @@ const ctx = {
   sessionManager: {
     getSessionFile: () => file,
     getSessionId: () => header.id,
-    getEntries: () => sessionRead('entries', asyncSessionReads ? [...records] : records),
+    getEntries() {
+      wholeReads++;
+      return sessionRead('entries', asyncSessionReads ? [...records] : records);
+    },
+    ...(process.env.QA_FOLDED_HISTORY === '1' ? {
+      getLeafId: () => records.at(-1)?.id,
+      async reduceHistory(reducer) {
+        const fold = folds.get(reducer) ?? { state: reducer.initial(), index: 0 };
+        while (fold.index < records.length) {
+          fold.state = reducer.add(fold.state, records[fold.index++]);
+          foldedEntries++;
+        }
+        folds.set(reducer, fold);
+        return fold.state;
+      },
+    } : {}),
     getLeafEntry: () => sessionRead('leaf', records.at(-1)),
     getEntry: id => sessionRead('entry', records.find(entry => entry.id === id)),
   },
@@ -248,6 +279,15 @@ extension(api);
 const input = createInterface({ input: process.stdin });
 input.on('line', async line => {
   const event = JSON.parse(line);
+  if (event.type === 'qa_list_bytes') {
+    console.log(`QA_LIST_BYTES ${listBytes}`);
+    listBytes = 0;
+    return;
+  }
+  if (event.type === 'qa_history_counts') {
+    console.log(`QA_HISTORY ${wholeReads} ${foldedEntries}`);
+    return;
+  }
   if (event.type === 'qa_arm_session_read') {
     armedSessionRead = event;
     console.log(`QA_SESSION_READ_ARMED ${event.id}`);
@@ -333,7 +373,7 @@ input.on('line', async line => {
     return;
   }
   if (event.type === 'qa_startup_timeout') {
-    for (const [timer, expire] of [...deadlines]) {
+    for (const [timer, expire] of [...deadlines, ...restoreDeadlines]) {
       clearTimeout(timer);
       expire();
     }
@@ -579,6 +619,7 @@ input.on('line', async line => {
       if (typeof item.continuationHeld === 'boolean') continuationHeld = item.continuationHeld;
       if (item.lifecycle) {
         const entry = { type: 'custom', customType: 'session-lifecycle',
+          ...(process.env.QA_FOLDED_HISTORY === '1' ? { id: randomUUID() } : {}),
           data: { sessionId: header.id, ...item.lifecycle } };
         appendFileSync(file, JSON.stringify(entry) + '\n');
         records.push(entry);
