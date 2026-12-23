@@ -419,7 +419,8 @@ async function loadEarlierHistory() {
       const height = messagesContainer.scrollHeight;
       const top = messagesContainer.scrollTop;
       const progress = renderSessionHistory(fresh.map(item => item.entry), true, fresh.map(item => item.offset),
-        selectConversation(page.conversation, fresh.map(item => item.index)), selected.sessionFile);
+        selectConversation(page.conversation, fresh.map(item => item.index)), selected.sessionFile,
+        selected.view !== 'conversation-v1');
       const merged = joinHistoryPage(selected, page, true);
       selected.entries = merged.entries;
       selected.offsets = merged.history?.offsets || [];
@@ -2846,7 +2847,7 @@ pollInstances();
 // Session history rendering
 // ═══════════════════════════════════════
 
-function renderSessionHistory(entries, prepend = false, offsets = [], conversation, sessionFile) {
+function renderSessionHistory(entries, prepend = false, offsets = [], conversation, sessionFile, measureProgress = prepend) {
   console.log(`[History] Rendering ${entries.length} entries`);
   let userCount = 0, assistantCount = 0, toolCardCount = 0, toolResultCount = 0;
   const lastTokens = lastInputTokens;
@@ -2859,7 +2860,7 @@ function renderSessionHistory(entries, prepend = false, offsets = [], conversati
   const displayCount = () => [...messagesContainer.querySelectorAll(
     '.message:not([hidden]), .tool-card, .task-history, .thinking-block, .compaction-history'
   )].filter(element => getComputedStyle(element).display !== 'none').length;
-  const displayed = displayCount();
+  const displayed = measureProgress ? displayCount() : undefined;
   messageRenderer.container = target;
   toolCardRenderer.container = target;
 
@@ -3006,11 +3007,9 @@ function renderSessionHistory(entries, prepend = false, offsets = [], conversati
 
   updateCostDisplay();
   updateTokenUsage();
-  if (prepend) return displayCount() - displayed;
-
   // The shared owner follows replacements only while output following is active.
-  requestRenderScroll();
-  return displayCount() - displayed;
+  if (!prepend) requestRenderScroll();
+  if (displayed !== undefined) return displayCount() - displayed;
 }
 
 // ═══════════════════════════════════════
