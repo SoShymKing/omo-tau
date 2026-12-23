@@ -14,7 +14,7 @@ export class LazyToolCardRenderer extends ToolCardRenderer {
   createHistoryCard(summary) { return this.updateToolCard(summary); }
   createToolCard(summary) { return this.updateToolCard(summary); }
 
-  updateToolCard(summary) {
+  updateToolCard(summary, deferPaint = false) {
     let model = this.toolCards.get(summary.toolCallId);
     if (!model) {
       model = { kind: 'tool', dataset: { toolCallId: summary.toolCallId }, status: 'unknown',
@@ -36,11 +36,19 @@ export class LazyToolCardRenderer extends ToolCardRenderer {
     model.data.revision = Math.max(model.data.revision, summary.revision ?? 0);
     if (statusRank[summary.status] >= statusRank[model.status]) model.status = summary.status;
     model.data.status = model.status;
+    model.paintDeferred = deferPaint && Boolean(model.group);
     if (!model.group) appendLazyActivity(this.container, model);
+    if (!model.paintDeferred) this.paintTool(summary.toolCallId);
+    return model;
+  }
+
+  paintTool(toolCallId) {
+    const model = this.toolCards.get(toolCallId);
+    if (!model) return;
+    model.paintDeferred = false;
     this.updateHeader(model);
     refreshActivityGroup(model.group);
     if (model.expanded) this.load(model);
-    return model;
   }
 
   addHistoryResult(id, result, isError) {
@@ -129,7 +137,8 @@ export class LazyToolCardRenderer extends ToolCardRenderer {
       this.renderDetails(model, detail);
       model.loadedKey = key;
     } catch (error) {
-      if (model.request !== request || request.controller.signal.aborted || error.name === 'AbortError') return;
+      if (model.request !== request || request.controller.signal.aborted || error.name === 'AbortError' ||
+          key !== detailKey(model.data)) return;
       body.textContent = error.message;
       const retry = document.createElement('button');
       retry.type = 'button';
@@ -139,7 +148,7 @@ export class LazyToolCardRenderer extends ToolCardRenderer {
     } finally {
       if (model.request === request) {
         model.request = null;
-        if (model.expanded && key !== detailKey(model.data)) this.load(model);
+        if (model.expanded && !model.paintDeferred && key !== detailKey(model.data)) this.load(model);
       }
     }
   }

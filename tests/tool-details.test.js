@@ -145,6 +145,52 @@ describe('lazy tool details in the real browser', () => {
     expect(await evaluate(() => container.querySelectorAll('.tool-card-body').length)).toBe(1);
   });
 
+  test('merges deferred progress immediately and refreshes an open tool only on paint', async () => {
+    const gate = { id: 'one', arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+    held = gate;
+    await evaluate(async () => {
+      tools.updateToolCard({ ...summary, status: 'pending', resultRef: null }, true);
+      await disclose(true);
+      const load = tools.load.bind(tools);
+      tools.load = model => (window.initialLoad = load(model));
+      container.querySelector('.tool-card-toggle').click();
+      tools.load = load;
+    });
+    await gate.arrived.promise;
+    revision = 4;
+    expect(await evaluate(() => {
+      tools.updateToolCard({ toolCallId: 'one', revision: 2, status: 'streaming', liveRef: 'live' }, true);
+      tools.updateToolCard({ toolCallId: 'one', revision: 4, status: 'complete', resultRef: 'result' }, true);
+      const model = tools.updateToolCard({ toolCallId: 'one', revision: 3, status: 'pending',
+        preview: 'new preview', callRef: null, resultRef: null, liveRef: null }, true);
+      return { data: model.data, header: model.node.querySelector('.tool-status').textContent,
+        preview: model.node.querySelector('.tool-args-preview').textContent,
+        activity: model.group.querySelector('.activity-status').textContent };
+    })).toEqual({
+      data: { toolCallId: 'one', toolName: 'read', preview: 'new preview',
+        revision: 4, status: 'complete', callRef: 'call', resultRef: 'result', liveRef: 'live' },
+      header: 'pending', preview: 'synthetic.txt', activity: '1 running',
+    });
+    gate.release.resolve();
+    expect(await evaluate(async () => {
+      await initialLoad;
+      const model = tools.toolCards.get('one');
+      return { output: Boolean(model.body.querySelector('.tool-output')), loading: Boolean(model.request) };
+    })).toEqual({ output: false, loading: false });
+    expect(requests).toHaveLength(1);
+
+    expect(await evaluate(async () => {
+      const ready = outputIs('output 4');
+      tools.paintTool('one');
+      await ready;
+      return { header: container.querySelector('.tool-status').textContent,
+        preview: container.querySelector('.tool-args-preview').textContent,
+        activity: container.querySelector('.activity-status').textContent };
+    })).toEqual({ header: 'complete', preview: 'new preview', activity: '' });
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toMatchObject({ callRef: 'call', resultRef: 'result', liveRef: 'live' });
+  });
+
   test.each(['close', 'clear'])('ignores held details after %s', async action => {
     // Given a response held while its tool is open.
     const gate = { id: 'one', arrived: Promise.withResolvers(), release: Promise.withResolvers() };

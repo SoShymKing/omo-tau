@@ -497,6 +497,7 @@ let renderFrameId = null;
 let renderGeneration = 0;
 let pendingMessagePaints = new Map();
 let pendingToolPaints = new Map();
+let pendingStreamStatus = false;
 let pendingScroll = false;
 let isFlushingRender = false;
 let followOutput = true;
@@ -534,7 +535,9 @@ function flushMessagePaint(element, batch = pendingMessagePaints) {
 function flushToolPaint(toolCallId, batch = pendingToolPaints) {
   const snapshot = batch.get(toolCallId);
   batch.delete(toolCallId);
-  if (snapshot && state.getToolExecution(toolCallId)?.status === 'streaming') {
+  if (snapshot?.projected) {
+    toolCardRenderer.paintTool(toolCallId);
+  } else if (snapshot && state.getToolExecution(toolCallId)?.status === 'streaming') {
     toolCardRenderer.updateToolCard(snapshot);
   }
 }
@@ -549,6 +552,7 @@ function flushRender() {
   pendingToolPaints = new Map();
   isFlushingRender = true;
   try {
+    if (pendingStreamStatus) updateStreamStatus();
     for (const element of messages.keys()) {
       if (generation !== renderGeneration) return;
       flushMessagePaint(element, messages);
@@ -579,6 +583,7 @@ function invalidateRender(preserveScroll = false) {
   renderFrameId = null;
   pendingMessagePaints.clear();
   pendingToolPaints.clear();
+  pendingStreamStatus = false;
   pendingScroll = false;
   explicitSmoothScroll = false;
   if (!preserveScroll) {
@@ -849,6 +854,8 @@ wsClient.addEventListener('sessionDeleted', ({ detail: file }) => {
 });
 
 wsClient.addEventListener('response', (e) => {
+  // Command completion is a synchronization point for preceding progress.
+  if (pendingStreamStatus) updateStreamStatus();
   const response = e.detail;
   state.handleQuestionResponse(response);
   if (response.command === 'answer_question') return;
@@ -889,7 +896,7 @@ function applySessionEvent(event) {
     todoPanelRenderer.render(state.todoState, state.getSession().todoExpanded);
   }
   handleRPCEvent(event);
-  updateStreamStatus();
+  if (event.streamStats) scheduleStreamStatus();
   if (Object.hasOwn(event, 'todoState')) {
     todoHistoryRenderer.render(event.todoState, messagesContainer);
     requestRenderScroll();
@@ -1185,6 +1192,7 @@ function handleMessageEnd(message) {
 }
 
 function handleToolExecutionStart(event) {
+  pendingToolPaints.delete(event.toolCallId);
   if (event.tool) {
     state.addToolExecution(event.toolCallId, event.tool);
     toolCardRenderer.createToolCard(event.tool);
@@ -1204,7 +1212,14 @@ function handleToolExecutionStart(event) {
 function handleToolExecutionUpdate(event) {
   if (event.tool) {
     state.updateToolExecution(event.toolCallId, event.tool);
-    toolCardRenderer.updateToolCard(event.tool);
+    if (conversationSets.enabled && event.tool.status === 'streaming') {
+      toolCardRenderer.updateToolCard(event.tool, true);
+      pendingToolPaints.set(event.toolCallId, { projected: true });
+      scheduleRender();
+    } else {
+      pendingToolPaints.delete(event.toolCallId);
+      toolCardRenderer.updateToolCard(event.tool);
+    }
     return;
   }
   const { toolCallId, partialResult } = event;
@@ -1226,6 +1241,7 @@ function handleToolExecutionUpdate(event) {
 
 function handleToolExecutionEnd(event) {
   if (event.tool) {
+    pendingToolPaints.delete(event.toolCallId);
     state.updateToolExecution(event.toolCallId, event.tool);
     toolCardRenderer.finalizeToolCard(event.toolCallId, { tool: event.tool }, event.tool.status === 'error');
     return;
@@ -2762,7 +2778,6 @@ function applyMirrorSync(data) {
   }
 }
 
-// Mark all live sessions in the sidebar with a green dot
 function updateSessionStatus(data, flush = true) {
   if (!data.sessionId || !data.sessionFile) return;
   if (typeof data.sessionName === 'string') sidebar.updateSessionName(data.sessionFile, data.sessionName);
@@ -2777,6 +2792,8 @@ function updateSessionStatus(data, flush = true) {
   }
   sidebar.setLive(data.sessionFile, data.status !== 'closed' && data.status !== 'disconnected');
   const session = state.updateSessionRoute(data.sessionFile, data.sessionId);
+  const continuingStream = state.isStreaming && session.isStreaming && data.isStreaming &&
+    !session.isCompacting && !data.isCompacting && session.status === data.status;
   session.status = data.status;
   session.isStreaming = !!data.isStreaming;
   session.isCompacting = !!data.isCompacting;
@@ -2800,7 +2817,8 @@ function updateSessionStatus(data, flush = true) {
       state.setStreaming(session.isStreaming);
       showTypingIndicator(session.isStreaming);
     }
-    if (session.isCompacting) handleCompactionStart();
+    if (continuingStream) scheduleStreamStatus();
+    else if (session.isCompacting) handleCompactionStart();
     else {
       // A status update cannot tell us whether compaction succeeded or failed.
       document.getElementById('compaction-indicator')?.remove();
@@ -3108,7 +3126,13 @@ function updateComposerActions() {
   abortBtn.classList.toggle('hidden', !showAbort);
 }
 
+function scheduleStreamStatus() {
+  pendingStreamStatus = true;
+  scheduleRender();
+}
+
 function updateStreamStatus() {
+  pendingStreamStatus = false;
   const session = state.getSession();
   const continuationState = session?.continuationState || (session?.continuationHeld ? 'paused' : null);
   const attention = !state.isStreaming && !session?.isCompacting && (session?.waitingForInput || continuationState);
