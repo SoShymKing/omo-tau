@@ -366,7 +366,9 @@ Keep the header, composer, message field, scroll-to-bottom control and transcrip
 surfaces, including expanded Activity and history, free of standard and WebKit
 backdrop filters. Use opaque `--bg-solid` for chrome over the transcript, including
 under the scroll-to-bottom hover tint, and keep existing in-flow theme fills.
-Sidebar and modal glass and the separately opened Context Window are unchanged.
+Desktop and mobile left session sidebars use opaque `--sidebar-bg` without
+backdrop filtering and retain the synchronized live-dot pulse. Modal glass and
+the separately opened Context Window are unchanged.
 
 ## 18. Hidden file panel containment
 
