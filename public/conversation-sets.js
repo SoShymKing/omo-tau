@@ -44,6 +44,33 @@ export function joinConversation(previous, page, entries, offsets) {
   };
 }
 
+// Only saved text is independent of the current attachment and tool authorities.
+// Position identifies a candidate, not its contents: snapshots can correct a record.
+function textRecord(entry) {
+  const message = entry?.message;
+  if (entry?.type !== 'message' || message?.images?.length) return false;
+  // Inline Markdown links can become session-bound file or image actions at readiness.
+  const safe = text => typeof text === 'string' && !text.startsWith('Generated image:') && !/\]\s*\(/.test(text);
+  if (message?.role === 'user' && typeof message.content === 'string') return safe(message.content);
+  return (message?.role === 'user' || message?.role === 'assistant') &&
+    Array.isArray(message.content) && message.content.length > 0 &&
+    message.content.every(block => block.type === 'text' && safe(block.text));
+}
+
+function savedTextBySet(entries, offsets, conversation) {
+  const groups = new Map();
+  entries.forEach((entry, index) => {
+    if (entry.type !== 'message' && entry.type !== 'compaction' &&
+        !(entry.type === 'custom' && entry.customType === 'senpi.todo-state')) return;
+    const key = conversation.entrySetKeys[index];
+    if (!groups.has(key)) groups.set(key, []);
+    const offset = offsets[index];
+    if (!Number.isSafeInteger(offset) || !textRecord(entry)) groups.set(key, null);
+    else groups.get(key)?.push({ offset, key: conversation.entryKeys[index], entry });
+  });
+  return groups;
+}
+
 /** Instructions are sidecars; response chunks retain their physical history positions. */
 export class ConversationSets {
   constructor(root, getSessionId) {
@@ -52,6 +79,42 @@ export class ConversationSets {
     this.sets = new Map();
     this.ordinal = 0;
     this.enabled = false;
+  }
+
+  retainedSets(previous, page) {
+    const retained = new Map();
+    const fileId = previous?.source?.fileId;
+    if (!this.enabled || !fileId || fileId !== page.history?.source?.fileId ||
+        page.history.source.endByte < previous.source.endByte || !previous.conversation ||
+        page.view !== 'conversation-v1' || !page.conversation) return retained;
+
+    const old = savedTextBySet(previous.entries, previous.offsets, previous.conversation);
+    const next = savedTextBySet(page.entries, page.history.offsets ?? [], page.conversation);
+    const definitions = new Map(previous.conversation.sets.map(set => [set.key, set]));
+    for (const definition of page.conversation.sets) {
+      const { key, instruction, partialBefore } = definition;
+      const set = this.sets.get(key);
+      const records = next.get(key);
+      const prior = old.get(key);
+      if (!set || set.element.parentNode !== this.root || partialBefore || !instruction ||
+          !records?.length || records.length !== prior?.length ||
+          records[0].entry.message.role !== 'user' || records[0].key !== instruction.entryKey ||
+          !textRecord(instruction.entry) || set.instructionKey !== instruction.entryKey ||
+          !set.instruction.firstElementChild ||
+          JSON.stringify(definitions.get(key)) !== JSON.stringify(definition)) continue;
+      // A live answer, pending prompt, or activity may have joined the last saved set.
+      if (set.body.childElementCount !== records.length - 1) continue;
+      if (records.every(({ entry, offset, key: entryKey }, i) => {
+        const priorRecord = prior[i];
+        if (offset !== priorRecord.offset || entryKey !== priorRecord.key ||
+            (entry !== priorRecord.entry && JSON.stringify(entry) !== JSON.stringify(priorRecord.entry))) return false;
+        if (!i) return true;
+        const row = set.body.children[i - 1];
+        return entry.message.role === 'assistant' && row.matches('.message.assistant.history') &&
+          row.dataset.historyKey === `${fileId}:${offset}`;
+      })) retained.set(key, set);
+    }
+    return retained;
   }
 
   ensure(definition) {
@@ -101,9 +164,13 @@ export class ConversationSets {
     return set;
   }
 
-  begin(conversation) {
+  begin(conversation, retained) {
     const chunks = new Map();
     for (const definition of conversation.sets) {
+      if (retained?.has(definition.key)) {
+        chunks.set(definition.key, null);
+        continue;
+      }
       this.ensure(definition);
       const chunk = document.createElement('div');
       chunk.dataset.lazyActivity = 'true';
@@ -114,8 +181,16 @@ export class ConversationSets {
 
   commit(chunks, prepend) {
     const inserted = document.createDocumentFragment();
+    let cursor = this.root.firstElementChild;
     for (const [key, chunk] of chunks) {
       const set = this.sets.get(key);
+      if (!chunk) {
+        // Flush newly built sets before the next retained one without detaching it.
+        if (inserted.childNodes.length) this.root.insertBefore(inserted, cursor);
+        if (cursor !== set.element) this.root.insertBefore(set.element, cursor);
+        cursor = set.element.nextElementSibling;
+        continue;
+      }
       if (!set.instruction.hasChildNodes() && !chunk.hasChildNodes() && !set.body.hasChildNodes()) continue;
       if (!set.instruction.hasChildNodes()) {
         const label = document.createElement('p');
@@ -157,8 +232,8 @@ export class ConversationSets {
     return set.instruction.querySelector('.message.user');
   }
 
-  clear() {
-    this.sets.clear();
+  clear(retained = new Map()) {
+    this.sets = new Map(retained);
     this.current = null;
   }
 }

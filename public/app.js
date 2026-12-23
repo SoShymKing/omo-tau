@@ -95,16 +95,16 @@ const messagesContainer = document.getElementById('messages');
 const conversationSets = new ConversationSets(messagesContainer, () => state.getSession()?.sessionId);
 let toolOwnerFile = null;
 
-function clearHistoryRenderers() {
+function clearHistoryRenderers(retained) {
   if (toolOwnerFile && toolCardRenderer.captureDisclosure) {
     state.getSession(toolOwnerFile).toolDisclosure = toolCardRenderer.captureDisclosure();
   }
   toolDetails.cancelAll();
   messageRenderer.container = messagesContainer;
   toolCardRenderer.container = messagesContainer;
-  messageRenderer.clear();
+  messageRenderer.clear(retained?.size ? new Set([...retained.values()].map(set => set.element)) : null);
   toolCardRenderer.clear();
-  conversationSets.clear();
+  conversationSets.clear(retained);
 }
 
 function configureHistoryView(page) {
@@ -425,7 +425,7 @@ async function loadEarlierHistory() {
       const top = messagesContainer.scrollTop;
       const progress = renderSessionHistory(fresh.map(item => item.entry), true, fresh.map(item => item.offset),
         selectConversation(page.conversation, fresh.map(item => item.index)), selected.sessionFile,
-        selected.view !== 'conversation-v1');
+        { measureProgress: selected.view !== 'conversation-v1' });
       const merged = joinHistoryPage(selected, page, true);
       selected.entries = merged.entries;
       selected.offsets = merged.history?.offsets || [];
@@ -2682,7 +2682,10 @@ function applyMirrorSync(data) {
   updateModelLabel();
   updateThinkingBtn();
 
-  // Clear and render message history
+  // Keep only verified persisted rows. Pending prompt reconciliation can remove
+  // an optimistic user node, so it always uses a fresh instruction renderer.
+  const retained = historyState?.sessionFile === data.sessionFile && !session.pendingPrompts.size
+    ? conversationSets.retainedSets(historyState, page) : undefined;
   historyState?.controller.abort();
   historyState = {
     view: page.view,
@@ -2698,7 +2701,7 @@ function applyMirrorSync(data) {
     loading: false,
     loaded: true,
   };
-  clearHistoryRenderers();
+  clearHistoryRenderers(retained);
   configureHistoryView(page);
   todoHistoryRenderer.reset();
   sessionTotalCost = 0;
@@ -2707,7 +2710,8 @@ function applyMirrorSync(data) {
   hideCompactButton();
 
   if (historyState.entries.length > 0) {
-    renderSessionHistory(historyState.entries, false, historyState.offsets, page.conversation, data.sessionFile);
+    renderSessionHistory(historyState.entries, false, historyState.offsets, page.conversation, data.sessionFile,
+      { retained });
   } else if (historyState.before == null && !data.streamingMessage && !data.toolExecutions?.length) {
     messageRenderer.renderWelcome();
   }
@@ -2857,13 +2861,14 @@ pollInstances();
 // Session history rendering
 // ═══════════════════════════════════════
 
-function renderSessionHistory(entries, prepend = false, offsets = [], conversation, sessionFile, measureProgress = prepend) {
+function renderSessionHistory(entries, prepend = false, offsets = [], conversation, sessionFile,
+  { measureProgress = prepend, retained } = {}) {
   console.log(`[History] Rendering ${entries.length} entries`);
   let userCount = 0, assistantCount = 0, toolCardCount = 0, toolResultCount = 0;
   const lastTokens = lastInputTokens;
   const usage = lastUsage;
   let target = prepend ? document.createElement('div') : messagesContainer;
-  const chunks = conversation ? conversationSets.begin(conversation) : null;
+  const chunks = conversation ? conversationSets.begin(conversation, retained) : null;
   const todoHistory = prepend ? new TodoHistoryRenderer() : todoHistoryRenderer;
   const compactionIds = new Set([...messagesContainer.querySelectorAll('[data-compaction-id]')]
     .map(row => row.dataset.compactionId));
@@ -2878,8 +2883,10 @@ function renderSessionHistory(entries, prepend = false, offsets = [], conversati
     for (const [index, entry] of entries.entries()) {
       if (chunks) {
         target = chunks.get(conversation.entrySetKeys[index]);
-        messageRenderer.container = target;
-        toolCardRenderer.container = target;
+        if (target) {
+          messageRenderer.container = target;
+          toolCardRenderer.container = target;
+        }
       }
       const historyKey = typeof offsets[index] === 'number' && historyState?.source
         ? `${historyState.source.fileId}:${offsets[index]}` : '';
@@ -2933,8 +2940,6 @@ function renderSessionHistory(entries, prepend = false, offsets = [], conversati
           }
         }
       } else if (msg.role === 'assistant') {
-        const textBlocks = (msg.content || []).filter((b) => b.type === 'text');
-        const thinkingBlocks = (msg.content || []).filter((b) => b.type === 'thinking');
         const toolCalls = (msg.content || []).filter((b) => b.type === 'toolCall');
 
         // Build content blocks for rendering
@@ -2945,21 +2950,15 @@ function renderSessionHistory(entries, prepend = false, offsets = [], conversati
           }
         }
 
-        const text = textBlocks.map((b) => b.text).join('\n');
-
         if (contentBlocks.length > 0) {
           assistantCount++;
-          const element = messageRenderer.renderAssistantMessage(
-            {
-              content: contentBlocks.length > 0 ? contentBlocks : text,
-              usage: msg.usage,
-              entryId: entry.id,
+          if (target) {
+            const element = messageRenderer.renderAssistantMessage({
+              content: contentBlocks, usage: msg.usage, entryId: entry.id,
               history: { sessionFile, offset: offsets[index] },
-            },
-            false,
-            true
-          );
-          if (historyKey) element.dataset.historyKey = historyKey;
+            }, false, true);
+            if (historyKey) element.dataset.historyKey = historyKey;
+          }
 
           // Track cost and tokens from history
           if (msg.usage?.cost?.total) {

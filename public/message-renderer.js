@@ -35,9 +35,15 @@ export class MessageRenderer {
     this.getSessionId = getSessionId;
   }
 
-  clear() {
+  clear(retained) {
     this.retractedReply = null;
-    this.container.innerHTML = '';
+    if (!retained?.size) {
+      this.container.replaceChildren();
+      return;
+    }
+    for (const row of [...this.container.children]) {
+      if (!retained.has(row)) row.remove();
+    }
   }
 
   /**
