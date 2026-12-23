@@ -135,6 +135,16 @@ export function removeLazyActivity(item) {
   } else refreshActivityGroup(group);
 }
 
+export function removeActivity(element) {
+  const group = activityOwners.get(element) || element.closest('.activity-group');
+  if (!group) return;
+  const item = lazyGroups.get(group)?.find(entry => entry.element === element);
+  if (item) return removeLazyActivity(item);
+  element.remove();
+  if (group.querySelector('.activity-items').childElementCount) refreshActivityGroup(group);
+  else group.remove();
+}
+
 export function appendActivity(container, element) {
   if (container.dataset.lazyActivity === 'true') {
     const item = {

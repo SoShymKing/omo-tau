@@ -176,6 +176,50 @@ describe('session ordering in the real browser renderer', () => {
     expect(unchanged).toBe(true);
   });
 
+  test('live transitions touch only matching rows and new copies inherit status', async () => {
+    const result = await evaluate(() => {
+      const path = 'C:\\work\\quoted "session".jsonl';
+      sidebar.projects[0].sessions[1].filePath = path;
+      sidebar.setLive(path, true);
+      sidebar.toggleFavourite(path);
+      sidebar.searchQuery = 'older';
+      sidebar._searchResults = [{
+        filePath: path, sessionName: 'Older', sessionTimestamp: '2025-01-01',
+        project: 'C:/work/alpha', matches: [{ snippet: 'older message' }],
+      }];
+      sidebar.renderSearchResults();
+      const live = () => [...container.querySelectorAll('.mirror-live')].map(row => row.dataset.filePath);
+      const initial = live();
+      const rows = [...container.querySelectorAll('.session-item')];
+      const normal = rows.find(row => row.dataset.filePath === path && row.closest('.project-group'));
+      sidebar.startRename(normal);
+      const editor = document.activeElement;
+      const observer = new MutationObserver(() => {});
+      observer.observe(container, { subtree: true, attributes: true, childList: true });
+      const query = container.querySelectorAll;
+      let duplicateQueries = 0;
+      container.querySelectorAll = function (...args) {
+        duplicateQueries++;
+        return query.apply(this, args);
+      };
+      sidebar.setLive(path, true);
+      sidebar.setLive('missing', false);
+      delete container.querySelectorAll;
+      const duplicateMutations = observer.takeRecords().length;
+      sidebar.setLive(path, false);
+      const changed = observer.takeRecords().map(record => [record.target.dataset.filePath, record.attributeName]);
+      observer.disconnect();
+      const preserved = rows.every(row => row.isConnected) && document.activeElement === editor;
+      sidebar.setSortMode('latest');
+      return { initial: initial.map(file => file === path), duplicateQueries, duplicateMutations, preserved,
+        changed: changed.map(([file, attribute]) => [file === path, attribute]), afterRender: live() };
+    });
+    expect(result).toEqual({
+      initial: [true, true, true], duplicateQueries: 0, duplicateMutations: 0, preserved: true,
+      changed: [[true, 'class'], [true, 'class'], [true, 'class']], afterRender: [],
+    });
+  });
+
   test('search and message matches survive mode changes and favourite rerenders', async () => {
     const result = await evaluate(async () => {
       sidebar.setSortMode('latest');

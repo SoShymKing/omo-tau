@@ -83,15 +83,20 @@ export class QuestionPanel {
       // Release its view ownership before that callback can render again.
       for (const form of previous) form.node.remove();
     }
-    this.container.hidden = !sessionFile || !supported || requests.length === 0;
-    this.summary.textContent = requests.length
+    const summary = requests.length
       ? `${requests.length} pending question${requests.length === 1 ? '' : 's'}`
       : 'Questions unavailable';
-    this.notice.textContent = !supported
+    const notice = !supported
       ? 'This session does not support question forms. Ordinary chat is still available.'
       : !connected ? 'Offline. Your answers are kept. Reconnect before submitting.'
         : !ready ? 'Waiting for the session to reconnect. Your answers are kept.'
           : 'Answer any questions, or leave a comment. Chat remains available.';
+    if (!requests.length && !this.forms.size && this.container.hidden === true &&
+        this.summary.textContent === summary && this.notice.textContent === notice) return;
+
+    this.container.hidden = !sessionFile || !supported || requests.length === 0;
+    this.summary.textContent = summary;
+    this.notice.textContent = notice;
     const pending = new Set(requests.map(entry => entry.question.requestId));
     for (const [id, form] of this.forms) {
       if (!pending.has(id)) {

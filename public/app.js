@@ -69,6 +69,13 @@ const streamLastReceived = document.getElementById('stream-last-received');
 const streamReceivedTime = document.getElementById('stream-received-time');
 const streamReceivedAge = document.getElementById('stream-received-age');
 const streamWaiting = document.getElementById('stream-waiting');
+const streamClock = new Intl.DateTimeFormat('en-GB', {
+  hour: 'numeric', minute: 'numeric', second: 'numeric', hour12: false,
+});
+const streamTimestamp = new Intl.DateTimeFormat('en-GB', {
+  year: 'numeric', month: 'numeric', day: 'numeric',
+  hour: 'numeric', minute: 'numeric', second: 'numeric', timeZoneName: 'short',
+});
 let streamStatusTimer = null;
 const sidebarEl = document.getElementById('sidebar');
 const sidebarToggle = document.getElementById('sidebar-toggle');
@@ -186,8 +193,6 @@ let isScrolledUp = false;
 let hasNewWhileScrolled = false;
 let lastUsage = null; // Full usage object for context visualiser
 const selectedSessionKey = `tau-selected-session:${location.origin}`;
-let isMirrorMode = false; // Set when mirror_sync received
-let liveSessions = [];
 let sessionStatusRevision = 0;
 let currentWorkspace = '';
 let pendingDialogRequests = [];
@@ -817,9 +822,8 @@ wsClient.addEventListener('sessionStatus', (e) => {
 
 wsClient.addEventListener('sessionDeleted', ({ detail: file }) => {
   sessionStatusRevision++;
-  liveSessions = liveSessions.filter(session => session.sessionFile !== file);
+  sidebar.setLive(file, false);
   sidebar.removeSession(file);
-  updateMirrorLiveIndicator();
   for (const storage of [sessionStorage, localStorage]) {
     if (storage.getItem(selectedSessionKey) === file) storage.removeItem(selectedSessionKey);
   }
@@ -1040,6 +1044,8 @@ let currentStreamingThinking = '';
 
 function finishStreamingMessage(message = null) {
   if (currentStreamingElement) {
+    const retracted = message && Array.isArray(message.content) && !message.content.length &&
+      !!(currentStreamingText || currentStreamingThinking);
     if (message) {
       currentStreamingText = getMessageText(message);
       currentStreamingThinking = Array.isArray(message.content)
@@ -1053,7 +1059,7 @@ function finishStreamingMessage(message = null) {
     flushMessagePaint(currentStreamingElement);
     messageRenderer.finalizeStreamingMessage(
       currentStreamingElement, message?.usage || null, currentStreamingThinking,
-      Array.isArray(message?.content) ? message.content : []
+      Array.isArray(message?.content) ? message.content : [], retracted
     );
   }
   currentStreamingElement = null;
@@ -2281,7 +2287,6 @@ refreshSessionsBtn.addEventListener('click', () => {
   refreshSessionsBtn.classList.add('spinning');
   sidebar.loadSessions().then(() => {
     setTimeout(() => refreshSessionsBtn.classList.remove('spinning'), 600);
-    if (isMirrorMode) updateMirrorLiveIndicator();
   });
 });
 
@@ -2327,7 +2332,6 @@ refreshSessionsBtn.addEventListener('click', () => {
 // Session search
 sessionSortSelect.addEventListener('change', () => {
   sidebar.setSortMode(sessionSortSelect.value);
-  if (isMirrorMode) updateMirrorLiveIndicator();
 });
 
 sessionSearchInput.addEventListener('input', () => {
@@ -2348,7 +2352,6 @@ async function newSession(directory, createDirectory = false) {
   workspaceDialog.close();
   hideLauncher();
   await sidebar.loadSessions();
-  updateMirrorLiveIndicator();
 }
 
 async function handleSessionSelect(session, project) {
@@ -2603,7 +2606,6 @@ function applyMirrorSync(data) {
   });
   invalidateRender(preserveScroll);
   console.log('[Mirror] Received state snapshot:', data.entries?.length, 'entries');
-  isMirrorMode = true;
   sessionStatusRevision++;
   if (isRecording) {
     isRecording = false;
@@ -2761,16 +2763,6 @@ function applyMirrorSync(data) {
 }
 
 // Mark all live sessions in the sidebar with a green dot
-function updateMirrorLiveIndicator() {
-  const liveFiles = new Set(liveSessions
-    .filter(item => item.status !== 'closed' && item.status !== 'disconnected')
-    .map(i => i.sessionFile));
-
-  document.querySelectorAll('.session-item').forEach(el => {
-    el.classList.toggle('mirror-live', liveFiles.has(el.dataset.filePath));
-  });
-}
-
 function updateSessionStatus(data, flush = true) {
   if (!data.sessionId || !data.sessionFile) return;
   if (typeof data.sessionName === 'string') sidebar.updateSessionName(data.sessionFile, data.sessionName);
@@ -2783,9 +2775,7 @@ function updateSessionStatus(data, flush = true) {
       if (error.name !== 'AbortError') messageRenderer.renderError(error.message);
     });
   }
-  const index = liveSessions.findIndex(item => item.sessionFile === data.sessionFile);
-  if (index < 0) liveSessions.push(data);
-  else liveSessions[index] = { ...liveSessions[index], ...data };
+  sidebar.setLive(data.sessionFile, data.status !== 'closed' && data.status !== 'disconnected');
   const session = state.updateSessionRoute(data.sessionFile, data.sessionId);
   session.status = data.status;
   session.isStreaming = !!data.isStreaming;
@@ -2804,7 +2794,6 @@ function updateSessionStatus(data, flush = true) {
     showTypingIndicator(false);
     updateUI();
   }
-  updateMirrorLiveIndicator();
   if (session === state.getSession() && data.sessionId === wsClient.sessionId &&
       wsClient.sessionReady && (!sessionPreview || sessionPreview.phase === 'ready')) {
     if (state.isStreaming !== session.isStreaming) {
@@ -2832,9 +2821,12 @@ async function pollInstances() {
       const data = await res.json();
       if (socket !== wsClient.ws || revision !== sessionStatusRevision) return;
       sessionStatusRevision++;
-      liveSessions = data.sessions || [];
+      const liveSessions = data.sessions || [];
+      const current = new Set(liveSessions.map(item => item.sessionFile));
+      for (const file of sidebar.liveFiles) {
+        if (!current.has(file)) sidebar.setLive(file, false);
+      }
       for (const session of liveSessions) updateSessionStatus(session);
-      updateMirrorLiveIndicator();
     }
   } catch {}
 }
@@ -3121,7 +3113,7 @@ function updateStreamStatus() {
   const continuationState = session?.continuationState || (session?.continuationHeld ? 'paused' : null);
   const attention = !state.isStreaming && !session?.isCompacting && (session?.waitingForInput || continuationState);
   const active = canSend() && (state.isStreaming || session?.activeWakeSources || attention);
-  streamStatus.hidden = !active;
+  if (streamStatus.hidden !== !active) streamStatus.hidden = !active;
   streamWaiting.classList.toggle('continuation-guidance', !!attention);
   if (!active) {
     clearInterval(streamStatusTimer);
@@ -3129,11 +3121,11 @@ function updateStreamStatus() {
     return;
   }
 
-  streamUpdateCount.hidden = !!attention;
+  if (streamUpdateCount.hidden !== !!attention) streamUpdateCount.hidden = !!attention;
   if (attention) {
-    streamLastReceived.hidden = true;
-    streamWaiting.hidden = false;
-    streamWaiting.textContent = session.waitingForInput
+    if (!streamLastReceived.hidden) streamLastReceived.hidden = true;
+    if (streamWaiting.hidden) streamWaiting.hidden = false;
+    const guidance = session.waitingForInput
       ? 'Session needs your input. Check the latest message.'
       : continuationState === 'paused' && session.continuationHeld
         ? 'Session paused. Send a message to continue.'
@@ -3143,23 +3135,35 @@ function updateStreamStatus() {
           stalled: 'Session has stalled. Check the latest message.',
           paused: 'Session is paused. Check the latest message.',
         }[continuationState];
+    if (streamWaiting.textContent !== guidance) streamWaiting.textContent = guidance;
     clearInterval(streamStatusTimer);
     streamStatusTimer = null;
     return;
   }
-  streamWaiting.textContent = 'Waiting for first stream update';
-  const { count, lastReceivedAt } = state.getSession().streamStats;
-  streamUpdateCount.textContent = `${count.toLocaleString('en-US')} stream update${count === 1 ? '' : 's'}`;
-  streamUpdateCount.dataset.count = String(count);
-  streamWaiting.hidden = lastReceivedAt !== null;
-  streamLastReceived.hidden = lastReceivedAt === null;
+  const { count, lastReceivedAt } = session.streamStats;
+  if (streamUpdateCount.dataset.count !== String(count)) {
+    streamUpdateCount.textContent = `${count.toLocaleString('en-US')} stream update${count === 1 ? '' : 's'}`;
+    streamUpdateCount.dataset.count = String(count);
+  }
+  const waiting = lastReceivedAt === null;
+  if (waiting && streamWaiting.textContent !== 'Waiting for first stream update') {
+    streamWaiting.textContent = 'Waiting for first stream update';
+  }
+  if (streamWaiting.hidden !== !waiting) streamWaiting.hidden = !waiting;
+  if (streamLastReceived.hidden !== waiting) streamLastReceived.hidden = waiting;
   if (lastReceivedAt !== null) {
     const received = new Date(lastReceivedAt);
-    streamReceivedTime.dateTime = received.toISOString();
-    streamReceivedTime.textContent = received.toLocaleTimeString('en-GB', { hour12: false });
-    streamReceivedTime.title = received.toLocaleString('en-GB', { timeZoneName: 'short' });
-    const seconds = Math.max(0, Math.floor((Date.now() - lastReceivedAt) / 1000));
-    streamReceivedAge.textContent = `(${seconds.toLocaleString('en-US')}s ago)`;
+    const iso = received.toISOString();
+    if (streamReceivedTime.dateTime !== iso) {
+      streamReceivedTime.dateTime = iso;
+      const time = streamClock.format(received);
+      if (streamReceivedTime.textContent !== time) streamReceivedTime.textContent = time;
+      const title = streamTimestamp.format(received);
+      if (streamReceivedTime.title !== title) streamReceivedTime.title = title;
+    }
+    const seconds = Math.max(0, Math.floor((Date.now() - received.getTime()) / 1000));
+    const age = `(${seconds.toLocaleString('en-US')}s ago)`;
+    if (streamReceivedAge.textContent !== age) streamReceivedAge.textContent = age;
   }
   if (streamStatusTimer === null) streamStatusTimer = setInterval(updateStreamStatus, 1000);
 }
@@ -3656,9 +3660,7 @@ messageRenderer.renderWelcome();
 const initialSessionFile = sessionStorage.getItem(selectedSessionKey) || localStorage.getItem(selectedSessionKey);
 if (initialSessionFile) void switchSession(initialSessionFile, { previewOnly: true });
 wsClient.connect();
-sidebar.loadSessions().then(() => {
-  if (isMirrorMode) updateMirrorLiveIndicator();
-});
+sidebar.loadSessions();
 initLauncher();
 
 // Register service worker for PWA

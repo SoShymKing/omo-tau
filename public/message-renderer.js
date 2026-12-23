@@ -3,7 +3,7 @@
  */
 
 import { renderMarkdown, renderUserMarkdown } from './markdown.js';
-import { appendActivity } from './activity-group.js';
+import { appendActivity, removeActivity } from './activity-group.js';
 import { appendAttachments, appendGeneratedImages } from './attachments.js';
 
 const generatedImageMarker = /^Generated image: generated-images[/\\](ig_[A-Za-z0-9_-]+\.(?:png|jpeg|jpg|webp))(?:\r?\nRevised prompt: .+)?$/s;
@@ -36,6 +36,7 @@ export class MessageRenderer {
   }
 
   clear() {
+    this.retractedReply = null;
     this.container.innerHTML = '';
   }
 
@@ -96,6 +97,10 @@ export class MessageRenderer {
   }
 
   renderAssistantMessage(message, isStreaming = false, isHistory = false) {
+    if (isStreaming && this.retractedReply) {
+      this.retractedReply.remove();
+      this.retractedReply = null;
+    }
     // Remove welcome message if present
     const welcome = this.container.querySelector('.welcome');
     if (welcome) welcome.remove();
@@ -169,7 +174,8 @@ export class MessageRenderer {
       this.thinkingBlocks.set(messageElement, thinkingDiv);
     }
     thinkingDiv.classList.toggle('streaming-thinking', isStreaming);
-    thinkingDiv.querySelector('.thinking-content').textContent = thinking;
+    const content = thinkingDiv.querySelector('.thinking-content');
+    if (content.textContent !== thinking) content.textContent = thinking;
   }
 
   updateStreamingThinking(messageElement, thinking) {
@@ -186,7 +192,7 @@ export class MessageRenderer {
     }
   }
 
-  finalizeStreamingMessage(messageElement, usage = null, thinking = '', blocks = []) {
+  finalizeStreamingMessage(messageElement, usage = null, thinking = '', blocks = [], retracted = false) {
     const contentDiv = messageElement.querySelector('.message-content');
     const text = assistantText(blocks);
     const hasGeneratedImages = text.generatedImages.size > 0;
@@ -194,9 +200,18 @@ export class MessageRenderer {
     if (contentDiv) {
       contentDiv.classList.remove('streaming');
       if (thinking) this._updateThinking(messageElement, thinking);
+      else if (this.thinkingBlocks.has(messageElement)) {
+        removeActivity(this.thinkingBlocks.get(messageElement));
+        this.thinkingBlocks.delete(messageElement);
+      }
       const hasAttachments = blocks.some(block => ['image', 'file', 'resource_link'].includes(block.type));
       if (!rawText.trim() && !hasAttachments) {
-        messageElement.remove();
+        // A retraction clears the existing reply in place until the next stream.
+        // Tool-only completions never need a placeholder.
+        if (retracted) {
+          messageElement.hidden = true;
+          this.retractedReply = messageElement;
+        } else messageElement.remove();
         this.scrollToBottom();
         return;
       }
