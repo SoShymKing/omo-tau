@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,10 +8,26 @@ import { basename, dirname, join, resolve } from "node:path";
 // Use only local model metadata. No credentials or inference requests are needed.
 const models = [
   { id: "gpt-6.3-astra", reasoning: true },
+  { id: "saved", reasoning: true },
   { id: "sparse", reasoning: true, thinkingLevelMap: {
     off: null, minimal: null, low: null, medium: null, high: "high", xhigh: null, max: "max",
   } },
 ];
+
+function seedConversation(directory, cwd) {
+  const timestamp = new Date().toISOString();
+  const sessionFile = join(directory, "saved.jsonl");
+  const selection = { provider: "tau-qa", modelId: "saved" };
+  const entries = [
+    { type: "session", version: 3, id: randomUUID(), cwd },
+    { type: "model_change", id: "a0000001", parentId: null, ...selection },
+    { type: "thinking_level_change", id: "a0000002", parentId: "a0000001", ...selection, thinkingLevel: "medium" },
+    { type: "message", id: "a0000003", parentId: "a0000002",
+      message: { role: "user", content: "Saved conversation", timestamp: Date.now() } },
+  ];
+  writeFileSync(sessionFile, entries.map(entry => JSON.stringify({ ...entry, timestamp })).join("\n") + "\n");
+  return sessionFile;
+}
 
 function waitForPort(directory, signal) {
   return new Promise((resolvePort, reject) => {
@@ -78,7 +95,8 @@ export async function withModelHost(check) {
       const port = await Promise.race([waitForPort(instances, signal), closed.then(() => {
         throw new Error("OMO closed before registering Tau");
       })]);
-      await check({ base: `http://127.0.0.1:${port}`, workspace, sessions });
+      const sessionFile = seedConversation(sessions, workspace);
+      await check({ base: `http://127.0.0.1:${port}`, workspace, sessionFile });
     } finally {
       gateway.stdin.end();
       await closed;

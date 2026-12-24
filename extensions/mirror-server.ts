@@ -1098,6 +1098,7 @@ export default function (pi: ExtensionAPI) {
     args.push("--mode", "rpc", "--auto-title-sessions");
     const sessionDir = `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
     args.push("--session-dir", path.join(SESSIONS_DIR, sessionDir));
+    // Let OMO resolve new chat defaults or restore the saved model and thinking level.
     if (sessionFile) args.push("--session", sessionFile);
     if (process.argv.includes("--no-extensions") || process.argv.includes("-ne")) {
       args.push("--no-extensions");
@@ -1110,12 +1111,6 @@ export default function (pi: ExtensionAPI) {
       }
     }
     for (const extension of extensions) args.push("--extension", extension);
-    const defaults = runtime.local?.metadata();
-    if (!sessionFile && isObject(defaults?.model) &&
-        typeof defaults.model.provider === "string" && typeof defaults.model.id === "string") {
-      args.push("--provider", defaults.model.provider, "--model", defaults.model.id);
-    }
-    if (!sessionFile && typeof defaults?.thinkingLevel === "string") args.push("--thinking", defaults.thinkingLevel);
     const nonce = randomUUID();
     const env: NodeJS.ProcessEnv = {
       ...process.env,
