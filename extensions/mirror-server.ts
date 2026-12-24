@@ -1998,13 +1998,15 @@ export default function (pi: ExtensionAPI) {
 
         // ─── Thinking ───
         case "cycle_thinking_level": {
-          const levels = ["off", "minimal", "low", "medium", "high"];
+          // Resolve the host's own model rules, including models without a level map.
+          const { getSupportedThinkingLevels }: typeof import("@mariozechner/pi-ai") = require("@mariozechner/pi-ai");
+          const levels = ctx?.model ? getSupportedThinkingLevels(ctx.model) : [];
           const current = pi.getThinkingLevel();
-          const idx = levels.indexOf(current);
-          const next = levels[(idx + 1) % levels.length];
-          pi.setThinkingLevel(next as any);
-          const actual = pi.getThinkingLevel();
-          sendTo(ws, success("cycle_thinking_level", { level: actual }));
+          if (levels.length > 0) {
+            const next = levels[(levels.indexOf(current) + 1) % levels.length];
+            if (next && next !== current) pi.setThinkingLevel(next);
+          }
+          sendTo(ws, success("cycle_thinking_level", { level: pi.getThinkingLevel() }));
           break;
         }
 
