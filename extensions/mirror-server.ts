@@ -1098,6 +1098,7 @@ export default function (pi: ExtensionAPI) {
     args.push("--mode", "rpc", "--auto-title-sessions");
     const sessionDir = `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
     args.push("--session-dir", path.join(SESSIONS_DIR, sessionDir));
+    // Let OMO resolve new chat defaults or restore the saved model and thinking level.
     if (sessionFile) args.push("--session", sessionFile);
     if (process.argv.includes("--no-extensions") || process.argv.includes("-ne")) {
       args.push("--no-extensions");
@@ -1110,12 +1111,6 @@ export default function (pi: ExtensionAPI) {
       }
     }
     for (const extension of extensions) args.push("--extension", extension);
-    const defaults = runtime.local?.metadata();
-    if (!sessionFile && isObject(defaults?.model) &&
-        typeof defaults.model.provider === "string" && typeof defaults.model.id === "string") {
-      args.push("--provider", defaults.model.provider, "--model", defaults.model.id);
-    }
-    if (!sessionFile && typeof defaults?.thinkingLevel === "string") args.push("--thinking", defaults.thinkingLevel);
     const nonce = randomUUID();
     const env: NodeJS.ProcessEnv = {
       ...process.env,
@@ -1998,13 +1993,15 @@ export default function (pi: ExtensionAPI) {
 
         // ─── Thinking ───
         case "cycle_thinking_level": {
-          const levels = ["off", "minimal", "low", "medium", "high"];
+          // Resolve the host's own model rules, including models without a level map.
+          const { getSupportedThinkingLevels }: typeof import("@mariozechner/pi-ai") = require("@mariozechner/pi-ai");
+          const levels = ctx?.model ? getSupportedThinkingLevels(ctx.model) : [];
           const current = pi.getThinkingLevel();
-          const idx = levels.indexOf(current);
-          const next = levels[(idx + 1) % levels.length];
-          pi.setThinkingLevel(next as any);
-          const actual = pi.getThinkingLevel();
-          sendTo(ws, success("cycle_thinking_level", { level: actual }));
+          if (levels.length > 0) {
+            const next = levels[(levels.indexOf(current) + 1) % levels.length];
+            if (next && next !== current) pi.setThinkingLevel(next);
+          }
+          sendTo(ws, success("cycle_thinking_level", { level: pi.getThinkingLevel() }));
           break;
         }
 
