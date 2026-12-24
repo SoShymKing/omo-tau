@@ -62,7 +62,7 @@ select:focus-visible {
 
   --bg-solid: #212121;
   --header-bg: rgba(33, 33, 33, 0.7);
-  --sidebar-bg-mobile: rgba(40, 40, 38, 0.95);
+  --sidebar-bg: rgb(40, 40, 38);
   --bg-glass: rgba(255, 255, 255, 0.04);
   --bg-glass-hover: rgba(255, 255, 255, 0.06);
   --bg-glass-active: rgba(255, 255, 255, 0.08);
@@ -108,7 +108,7 @@ select:focus-visible {
 
   --bg-solid: #000000;
   --header-bg: rgba(0, 0, 0, 0.65);
-  --sidebar-bg-mobile: rgba(18, 18, 17, 0.95);
+  --sidebar-bg: rgb(18, 18, 17);
   --bg-glass: rgba(255, 255, 255, 0.03);
   --bg-glass-hover: rgba(255, 255, 255, 0.05);
   --bg-glass-active: rgba(255, 255, 255, 0.07);
@@ -154,7 +154,7 @@ select:focus-visible {
 
   --bg-solid: #1a1d26;
   --header-bg: rgba(26, 29, 38, 0.65);
-  --sidebar-bg-mobile: rgba(30, 34, 44, 0.95);
+  --sidebar-bg: rgb(30, 34, 44);
   --bg-glass: rgba(255, 255, 255, 0.04);
   --bg-glass-hover: rgba(255, 255, 255, 0.07);
   --bg-glass-active: rgba(255, 255, 255, 0.09);
@@ -202,7 +202,7 @@ select:focus-visible {
 
   --bg-solid: #ffffff;
   --header-bg: rgba(255, 255, 255, 0.65);
-  --sidebar-bg-mobile: rgba(242, 242, 247, 0.95);
+  --sidebar-bg: rgb(242, 242, 247);
   --bg-glass: rgba(0, 0, 0, 0.03);
   --bg-glass-hover: rgba(0, 0, 0, 0.06);
   --bg-glass-active: rgba(0, 0, 0, 0.09);
@@ -250,7 +250,7 @@ select:focus-visible {
 
   --bg-solid: #f4f1ec;
   --header-bg: rgba(244, 241, 236, 0.65);
-  --sidebar-bg-mobile: rgba(240, 234, 224, 0.95);
+  --sidebar-bg: rgb(240, 234, 224);
   --bg-glass: rgba(244, 241, 236, 0.6);
   --bg-glass-hover: rgba(0, 0, 0, 0.06);
   --bg-glass-active: rgba(0, 0, 0, 0.10);
@@ -298,7 +298,7 @@ select:focus-visible {
 
   --bg-solid: #f0f2ec;
   --header-bg: rgba(240, 242, 236, 0.65);
-  --sidebar-bg-mobile: rgba(232, 238, 226, 0.95);
+  --sidebar-bg: rgb(232, 238, 226);
   --bg-glass: rgba(240, 242, 236, 0.6);
   --bg-glass-hover: rgba(0, 0, 0, 0.06);
   --bg-glass-active: rgba(0, 0, 0, 0.10);
@@ -365,15 +365,13 @@ body {
 
 
 /* ═══════════════════════════════════════════════════════
-   Sidebar — smoked glass panel
+   Sidebar — opaque session panel
    ═══════════════════════════════════════════════════════ */
 
 .sidebar {
   width: var(--sidebar-width);
   min-width: var(--sidebar-width);
-  background: var(--sidebar-bg-mobile);
-  backdrop-filter: blur(var(--blur-heavy)) saturate(1.5);
-  -webkit-backdrop-filter: blur(var(--blur-heavy)) saturate(1.5);
+  background: var(--sidebar-bg);
   border-right: none;
 
   display: flex;
@@ -916,16 +914,14 @@ body {
   z-index: 1;
 }
 
-/* Header — translucent toolbar */
+/* Header — solid toolbar over the scrolling transcript */
 .header {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   padding: 8px 16px;
-  background: var(--header-bg);
-  backdrop-filter: blur(40px) saturate(1.5);
-  -webkit-backdrop-filter: blur(40px) saturate(1.5);
+  background: var(--bg-solid);
   border-bottom: 1px solid var(--border);
   min-height: 44px;
   -webkit-app-region: drag;
@@ -1839,7 +1835,6 @@ body {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   font-family: 'SF Mono', 'Menlo', 'Monaco', monospace;
-  backdrop-filter: blur(12px);
 }
 
 /* ═══════════════════════════════════════════════════════
@@ -1901,8 +1896,6 @@ body {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   border-bottom-right-radius: 6px;
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
   box-shadow: var(--shadow-sm);
   white-space: pre-wrap;
   font-weight: 500;
@@ -2241,7 +2234,6 @@ body {
   overflow: hidden;
   border: 1px solid var(--border);
   background: rgba(0, 0, 0, 0.25);
-  backdrop-filter: blur(12px);
 }
 
 :root[data-theme="clean"] .code-block-wrapper,
@@ -2341,7 +2333,6 @@ code {
   align-self: flex-start;
   width: 100%;
   flex-shrink: 0;
-  backdrop-filter: blur(12px);
   transition: border-color var(--duration) var(--ease), box-shadow var(--duration) var(--ease);
 }
 
@@ -2458,7 +2449,6 @@ body.hide-thinking .activity-group:not(.has-tools) { display: none; }
   align-self: flex-start;
   width: 100%;
   flex-shrink: 0;
-  backdrop-filter: blur(12px);
   transition: border-color var(--duration) var(--ease);
 }
 
@@ -2714,9 +2704,7 @@ body.hide-thinking .activity-group:not(.has-tools) { display: none; }
 
 .input-area {
   padding: 10px 20px 12px;
-  background: var(--header-bg);
-  backdrop-filter: blur(40px) saturate(1.5);
-  -webkit-backdrop-filter: blur(40px) saturate(1.5);
+  background: var(--bg-solid);
   border-top: none;
   position: absolute;
   bottom: 0;
@@ -3204,8 +3192,6 @@ body.hide-thinking .activity-group:not(.has-tools) { display: none; }
   max-height: 160px;
   line-height: 1.45;
   overflow-y: auto;
-  backdrop-filter: blur(var(--blur));
-  -webkit-backdrop-filter: blur(var(--blur));
   transition: all var(--duration) var(--ease);
 }
 
@@ -3752,7 +3738,7 @@ button.command-item:focus-visible, .command-search:focus-visible { outline: 2px 
   width: 36px;
   height: 36px;
   border-radius: 50%;
-  background: var(--bg-glass-strong);
+  background: var(--bg-solid);
   border: 1px solid var(--border-hover);
   color: var(--text-secondary);
   cursor: pointer;
@@ -3762,8 +3748,6 @@ button.command-item:focus-visible, .command-search:focus-visible { outline: 2px 
   z-index: 20;
   transition: all 0.25s var(--ease), opacity 0.2s var(--ease), transform 0.2s var(--ease);
   box-shadow: var(--shadow-md);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   animation: popIn 0.25s var(--spring);
   padding: 0;
   opacity: 1;
@@ -3786,7 +3770,7 @@ button.command-item:focus-visible, .command-search:focus-visible { outline: 2px 
 
 .scroll-bottom-btn:hover {
   transform: scale(1.12);
-  background: var(--bg-glass-active);
+  background: linear-gradient(var(--bg-glass-active), var(--bg-glass-active)), var(--bg-solid);
   color: var(--text-primary);
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-glow), var(--shadow-md);
@@ -3875,7 +3859,6 @@ button.command-item:focus-visible, .command-search:focus-visible { outline: 2px 
   color: var(--error);
   font-size: 13px;
   line-height: 1.5;
-  backdrop-filter: blur(8px);
 }
 
 .system-message {
@@ -4242,9 +4225,6 @@ button.command-item:focus-visible, .command-search:focus-visible { outline: 2px 
     transform: translateX(0);
     transition: transform 0.3s var(--ease);
     border-right: none;
-    background: var(--sidebar-bg-mobile);
-    backdrop-filter: blur(40px) saturate(1.5);
-    -webkit-backdrop-filter: blur(40px) saturate(1.5);
   }
 
   .sidebar.collapsed {

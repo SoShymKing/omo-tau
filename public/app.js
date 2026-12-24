@@ -69,6 +69,13 @@ const streamLastReceived = document.getElementById('stream-last-received');
 const streamReceivedTime = document.getElementById('stream-received-time');
 const streamReceivedAge = document.getElementById('stream-received-age');
 const streamWaiting = document.getElementById('stream-waiting');
+const streamClock = new Intl.DateTimeFormat('en-GB', {
+  hour: 'numeric', minute: 'numeric', second: 'numeric', hour12: false,
+});
+const streamTimestamp = new Intl.DateTimeFormat('en-GB', {
+  year: 'numeric', month: 'numeric', day: 'numeric',
+  hour: 'numeric', minute: 'numeric', second: 'numeric', timeZoneName: 'short',
+});
 let streamStatusTimer = null;
 const sidebarEl = document.getElementById('sidebar');
 const sidebarToggle = document.getElementById('sidebar-toggle');
@@ -88,16 +95,16 @@ const messagesContainer = document.getElementById('messages');
 const conversationSets = new ConversationSets(messagesContainer, () => state.getSession()?.sessionId);
 let toolOwnerFile = null;
 
-function clearHistoryRenderers() {
+function clearHistoryRenderers(retained) {
   if (toolOwnerFile && toolCardRenderer.captureDisclosure) {
     state.getSession(toolOwnerFile).toolDisclosure = toolCardRenderer.captureDisclosure();
   }
   toolDetails.cancelAll();
   messageRenderer.container = messagesContainer;
   toolCardRenderer.container = messagesContainer;
-  messageRenderer.clear();
+  messageRenderer.clear(retained?.size ? new Set([...retained.values()].map(set => set.element)) : null);
   toolCardRenderer.clear();
-  conversationSets.clear();
+  conversationSets.clear(retained);
 }
 
 function configureHistoryView(page) {
@@ -186,8 +193,6 @@ let isScrolledUp = false;
 let hasNewWhileScrolled = false;
 let lastUsage = null; // Full usage object for context visualiser
 const selectedSessionKey = `tau-selected-session:${location.origin}`;
-let isMirrorMode = false; // Set when mirror_sync received
-let liveSessions = [];
 let sessionStatusRevision = 0;
 let currentWorkspace = '';
 let pendingDialogRequests = [];
@@ -419,7 +424,8 @@ async function loadEarlierHistory() {
       const height = messagesContainer.scrollHeight;
       const top = messagesContainer.scrollTop;
       const progress = renderSessionHistory(fresh.map(item => item.entry), true, fresh.map(item => item.offset),
-        selectConversation(page.conversation, fresh.map(item => item.index)), selected.sessionFile);
+        selectConversation(page.conversation, fresh.map(item => item.index)), selected.sessionFile,
+        { measureProgress: selected.view !== 'conversation-v1' });
       const merged = joinHistoryPage(selected, page, true);
       selected.entries = merged.entries;
       selected.offsets = merged.history?.offsets || [];
@@ -491,6 +497,7 @@ let renderFrameId = null;
 let renderGeneration = 0;
 let pendingMessagePaints = new Map();
 let pendingToolPaints = new Map();
+let pendingStreamStatus = false;
 let pendingScroll = false;
 let isFlushingRender = false;
 let followOutput = true;
@@ -528,7 +535,9 @@ function flushMessagePaint(element, batch = pendingMessagePaints) {
 function flushToolPaint(toolCallId, batch = pendingToolPaints) {
   const snapshot = batch.get(toolCallId);
   batch.delete(toolCallId);
-  if (snapshot && state.getToolExecution(toolCallId)?.status === 'streaming') {
+  if (snapshot?.projected) {
+    toolCardRenderer.paintTool(toolCallId);
+  } else if (snapshot && state.getToolExecution(toolCallId)?.status === 'streaming') {
     toolCardRenderer.updateToolCard(snapshot);
   }
 }
@@ -543,6 +552,7 @@ function flushRender() {
   pendingToolPaints = new Map();
   isFlushingRender = true;
   try {
+    if (pendingStreamStatus) updateStreamStatus();
     for (const element of messages.keys()) {
       if (generation !== renderGeneration) return;
       flushMessagePaint(element, messages);
@@ -573,6 +583,7 @@ function invalidateRender(preserveScroll = false) {
   renderFrameId = null;
   pendingMessagePaints.clear();
   pendingToolPaints.clear();
+  pendingStreamStatus = false;
   pendingScroll = false;
   explicitSmoothScroll = false;
   if (!preserveScroll) {
@@ -816,9 +827,8 @@ wsClient.addEventListener('sessionStatus', (e) => {
 
 wsClient.addEventListener('sessionDeleted', ({ detail: file }) => {
   sessionStatusRevision++;
-  liveSessions = liveSessions.filter(session => session.sessionFile !== file);
+  sidebar.setLive(file, false);
   sidebar.removeSession(file);
-  updateMirrorLiveIndicator();
   for (const storage of [sessionStorage, localStorage]) {
     if (storage.getItem(selectedSessionKey) === file) storage.removeItem(selectedSessionKey);
   }
@@ -844,6 +854,8 @@ wsClient.addEventListener('sessionDeleted', ({ detail: file }) => {
 });
 
 wsClient.addEventListener('response', (e) => {
+  // Command completion is a synchronization point for preceding progress.
+  if (pendingStreamStatus) updateStreamStatus();
   const response = e.detail;
   state.handleQuestionResponse(response);
   if (response.command === 'answer_question') return;
@@ -884,7 +896,7 @@ function applySessionEvent(event) {
     todoPanelRenderer.render(state.todoState, state.getSession().todoExpanded);
   }
   handleRPCEvent(event);
-  updateStreamStatus();
+  if (event.streamStats) scheduleStreamStatus();
   if (Object.hasOwn(event, 'todoState')) {
     todoHistoryRenderer.render(event.todoState, messagesContainer);
     requestRenderScroll();
@@ -1039,6 +1051,8 @@ let currentStreamingThinking = '';
 
 function finishStreamingMessage(message = null) {
   if (currentStreamingElement) {
+    const retracted = message && Array.isArray(message.content) && !message.content.length &&
+      !!(currentStreamingText || currentStreamingThinking);
     if (message) {
       currentStreamingText = getMessageText(message);
       currentStreamingThinking = Array.isArray(message.content)
@@ -1052,7 +1066,7 @@ function finishStreamingMessage(message = null) {
     flushMessagePaint(currentStreamingElement);
     messageRenderer.finalizeStreamingMessage(
       currentStreamingElement, message?.usage || null, currentStreamingThinking,
-      Array.isArray(message?.content) ? message.content : []
+      Array.isArray(message?.content) ? message.content : [], retracted
     );
   }
   currentStreamingElement = null;
@@ -1178,6 +1192,7 @@ function handleMessageEnd(message) {
 }
 
 function handleToolExecutionStart(event) {
+  pendingToolPaints.delete(event.toolCallId);
   if (event.tool) {
     state.addToolExecution(event.toolCallId, event.tool);
     toolCardRenderer.createToolCard(event.tool);
@@ -1197,7 +1212,14 @@ function handleToolExecutionStart(event) {
 function handleToolExecutionUpdate(event) {
   if (event.tool) {
     state.updateToolExecution(event.toolCallId, event.tool);
-    toolCardRenderer.updateToolCard(event.tool);
+    if (conversationSets.enabled && event.tool.status === 'streaming') {
+      toolCardRenderer.updateToolCard(event.tool, true);
+      pendingToolPaints.set(event.toolCallId, { projected: true });
+      scheduleRender();
+    } else {
+      pendingToolPaints.delete(event.toolCallId);
+      toolCardRenderer.updateToolCard(event.tool);
+    }
     return;
   }
   const { toolCallId, partialResult } = event;
@@ -1219,6 +1241,7 @@ function handleToolExecutionUpdate(event) {
 
 function handleToolExecutionEnd(event) {
   if (event.tool) {
+    pendingToolPaints.delete(event.toolCallId);
     state.updateToolExecution(event.toolCallId, event.tool);
     toolCardRenderer.finalizeToolCard(event.toolCallId, { tool: event.tool }, event.tool.status === 'error');
     return;
@@ -2280,7 +2303,6 @@ refreshSessionsBtn.addEventListener('click', () => {
   refreshSessionsBtn.classList.add('spinning');
   sidebar.loadSessions().then(() => {
     setTimeout(() => refreshSessionsBtn.classList.remove('spinning'), 600);
-    if (isMirrorMode) updateMirrorLiveIndicator();
   });
 });
 
@@ -2326,7 +2348,6 @@ refreshSessionsBtn.addEventListener('click', () => {
 // Session search
 sessionSortSelect.addEventListener('change', () => {
   sidebar.setSortMode(sessionSortSelect.value);
-  if (isMirrorMode) updateMirrorLiveIndicator();
 });
 
 sessionSearchInput.addEventListener('input', () => {
@@ -2347,7 +2368,6 @@ async function newSession(directory, createDirectory = false) {
   workspaceDialog.close();
   hideLauncher();
   await sidebar.loadSessions();
-  updateMirrorLiveIndicator();
 }
 
 async function handleSessionSelect(session, project) {
@@ -2602,7 +2622,6 @@ function applyMirrorSync(data) {
   });
   invalidateRender(preserveScroll);
   console.log('[Mirror] Received state snapshot:', data.entries?.length, 'entries');
-  isMirrorMode = true;
   sessionStatusRevision++;
   if (isRecording) {
     isRecording = false;
@@ -2663,7 +2682,10 @@ function applyMirrorSync(data) {
   updateModelLabel();
   updateThinkingBtn();
 
-  // Clear and render message history
+  // Keep only verified persisted rows. Pending prompt reconciliation can remove
+  // an optimistic user node, so it always uses a fresh instruction renderer.
+  const retained = historyState?.sessionFile === data.sessionFile && !session.pendingPrompts.size
+    ? conversationSets.retainedSets(historyState, page) : undefined;
   historyState?.controller.abort();
   historyState = {
     view: page.view,
@@ -2679,7 +2701,7 @@ function applyMirrorSync(data) {
     loading: false,
     loaded: true,
   };
-  clearHistoryRenderers();
+  clearHistoryRenderers(retained);
   configureHistoryView(page);
   todoHistoryRenderer.reset();
   sessionTotalCost = 0;
@@ -2688,7 +2710,8 @@ function applyMirrorSync(data) {
   hideCompactButton();
 
   if (historyState.entries.length > 0) {
-    renderSessionHistory(historyState.entries, false, historyState.offsets, page.conversation, data.sessionFile);
+    renderSessionHistory(historyState.entries, false, historyState.offsets, page.conversation, data.sessionFile,
+      { retained });
   } else if (historyState.before == null && !data.streamingMessage && !data.toolExecutions?.length) {
     messageRenderer.renderWelcome();
   }
@@ -2759,17 +2782,6 @@ function applyMirrorSync(data) {
   }
 }
 
-// Mark all live sessions in the sidebar with a green dot
-function updateMirrorLiveIndicator() {
-  const liveFiles = new Set(liveSessions
-    .filter(item => item.status !== 'closed' && item.status !== 'disconnected')
-    .map(i => i.sessionFile));
-
-  document.querySelectorAll('.session-item').forEach(el => {
-    el.classList.toggle('mirror-live', liveFiles.has(el.dataset.filePath));
-  });
-}
-
 function updateSessionStatus(data, flush = true) {
   if (!data.sessionId || !data.sessionFile) return;
   if (typeof data.sessionName === 'string') sidebar.updateSessionName(data.sessionFile, data.sessionName);
@@ -2782,10 +2794,10 @@ function updateSessionStatus(data, flush = true) {
       if (error.name !== 'AbortError') messageRenderer.renderError(error.message);
     });
   }
-  const index = liveSessions.findIndex(item => item.sessionFile === data.sessionFile);
-  if (index < 0) liveSessions.push(data);
-  else liveSessions[index] = { ...liveSessions[index], ...data };
+  sidebar.setLive(data.sessionFile, data.status !== 'closed' && data.status !== 'disconnected');
   const session = state.updateSessionRoute(data.sessionFile, data.sessionId);
+  const continuingStream = state.isStreaming && session.isStreaming && data.isStreaming &&
+    !session.isCompacting && !data.isCompacting && session.status === data.status;
   session.status = data.status;
   session.isStreaming = !!data.isStreaming;
   session.isCompacting = !!data.isCompacting;
@@ -2803,14 +2815,14 @@ function updateSessionStatus(data, flush = true) {
     showTypingIndicator(false);
     updateUI();
   }
-  updateMirrorLiveIndicator();
   if (session === state.getSession() && data.sessionId === wsClient.sessionId &&
       wsClient.sessionReady && (!sessionPreview || sessionPreview.phase === 'ready')) {
     if (state.isStreaming !== session.isStreaming) {
       state.setStreaming(session.isStreaming);
       showTypingIndicator(session.isStreaming);
     }
-    if (session.isCompacting) handleCompactionStart();
+    if (continuingStream) scheduleStreamStatus();
+    else if (session.isCompacting) handleCompactionStart();
     else {
       // A status update cannot tell us whether compaction succeeded or failed.
       document.getElementById('compaction-indicator')?.remove();
@@ -2831,9 +2843,12 @@ async function pollInstances() {
       const data = await res.json();
       if (socket !== wsClient.ws || revision !== sessionStatusRevision) return;
       sessionStatusRevision++;
-      liveSessions = data.sessions || [];
+      const liveSessions = data.sessions || [];
+      const current = new Set(liveSessions.map(item => item.sessionFile));
+      for (const file of sidebar.liveFiles) {
+        if (!current.has(file)) sidebar.setLive(file, false);
+      }
       for (const session of liveSessions) updateSessionStatus(session);
-      updateMirrorLiveIndicator();
     }
   } catch {}
 }
@@ -2846,20 +2861,21 @@ pollInstances();
 // Session history rendering
 // ═══════════════════════════════════════
 
-function renderSessionHistory(entries, prepend = false, offsets = [], conversation, sessionFile) {
+function renderSessionHistory(entries, prepend = false, offsets = [], conversation, sessionFile,
+  { measureProgress = prepend, retained } = {}) {
   console.log(`[History] Rendering ${entries.length} entries`);
   let userCount = 0, assistantCount = 0, toolCardCount = 0, toolResultCount = 0;
   const lastTokens = lastInputTokens;
   const usage = lastUsage;
   let target = prepend ? document.createElement('div') : messagesContainer;
-  const chunks = conversation ? conversationSets.begin(conversation) : null;
+  const chunks = conversation ? conversationSets.begin(conversation, retained) : null;
   const todoHistory = prepend ? new TodoHistoryRenderer() : todoHistoryRenderer;
   const compactionIds = new Set([...messagesContainer.querySelectorAll('[data-compaction-id]')]
     .map(row => row.dataset.compactionId));
   const displayCount = () => [...messagesContainer.querySelectorAll(
     '.message:not([hidden]), .tool-card, .task-history, .thinking-block, .compaction-history'
   )].filter(element => getComputedStyle(element).display !== 'none').length;
-  const displayed = displayCount();
+  const displayed = measureProgress ? displayCount() : undefined;
   messageRenderer.container = target;
   toolCardRenderer.container = target;
 
@@ -2867,8 +2883,10 @@ function renderSessionHistory(entries, prepend = false, offsets = [], conversati
     for (const [index, entry] of entries.entries()) {
       if (chunks) {
         target = chunks.get(conversation.entrySetKeys[index]);
-        messageRenderer.container = target;
-        toolCardRenderer.container = target;
+        if (target) {
+          messageRenderer.container = target;
+          toolCardRenderer.container = target;
+        }
       }
       const historyKey = typeof offsets[index] === 'number' && historyState?.source
         ? `${historyState.source.fileId}:${offsets[index]}` : '';
@@ -2922,8 +2940,6 @@ function renderSessionHistory(entries, prepend = false, offsets = [], conversati
           }
         }
       } else if (msg.role === 'assistant') {
-        const textBlocks = (msg.content || []).filter((b) => b.type === 'text');
-        const thinkingBlocks = (msg.content || []).filter((b) => b.type === 'thinking');
         const toolCalls = (msg.content || []).filter((b) => b.type === 'toolCall');
 
         // Build content blocks for rendering
@@ -2934,21 +2950,15 @@ function renderSessionHistory(entries, prepend = false, offsets = [], conversati
           }
         }
 
-        const text = textBlocks.map((b) => b.text).join('\n');
-
         if (contentBlocks.length > 0) {
           assistantCount++;
-          const element = messageRenderer.renderAssistantMessage(
-            {
-              content: contentBlocks.length > 0 ? contentBlocks : text,
-              usage: msg.usage,
-              entryId: entry.id,
+          if (target) {
+            const element = messageRenderer.renderAssistantMessage({
+              content: contentBlocks, usage: msg.usage, entryId: entry.id,
               history: { sessionFile, offset: offsets[index] },
-            },
-            false,
-            true
-          );
-          if (historyKey) element.dataset.historyKey = historyKey;
+            }, false, true);
+            if (historyKey) element.dataset.historyKey = historyKey;
+          }
 
           // Track cost and tokens from history
           if (msg.usage?.cost?.total) {
@@ -3006,11 +3016,9 @@ function renderSessionHistory(entries, prepend = false, offsets = [], conversati
 
   updateCostDisplay();
   updateTokenUsage();
-  if (prepend) return displayCount() - displayed;
-
   // The shared owner follows replacements only while output following is active.
-  requestRenderScroll();
-  return displayCount() - displayed;
+  if (!prepend) requestRenderScroll();
+  if (displayed !== undefined) return displayCount() - displayed;
 }
 
 // ═══════════════════════════════════════
@@ -3117,12 +3125,18 @@ function updateComposerActions() {
   abortBtn.classList.toggle('hidden', !showAbort);
 }
 
+function scheduleStreamStatus() {
+  pendingStreamStatus = true;
+  scheduleRender();
+}
+
 function updateStreamStatus() {
+  pendingStreamStatus = false;
   const session = state.getSession();
   const continuationState = session?.continuationState || (session?.continuationHeld ? 'paused' : null);
   const attention = !state.isStreaming && !session?.isCompacting && (session?.waitingForInput || continuationState);
   const active = canSend() && (state.isStreaming || session?.activeWakeSources || attention);
-  streamStatus.hidden = !active;
+  if (streamStatus.hidden !== !active) streamStatus.hidden = !active;
   streamWaiting.classList.toggle('continuation-guidance', !!attention);
   if (!active) {
     clearInterval(streamStatusTimer);
@@ -3130,11 +3144,11 @@ function updateStreamStatus() {
     return;
   }
 
-  streamUpdateCount.hidden = !!attention;
+  if (streamUpdateCount.hidden !== !!attention) streamUpdateCount.hidden = !!attention;
   if (attention) {
-    streamLastReceived.hidden = true;
-    streamWaiting.hidden = false;
-    streamWaiting.textContent = session.waitingForInput
+    if (!streamLastReceived.hidden) streamLastReceived.hidden = true;
+    if (streamWaiting.hidden) streamWaiting.hidden = false;
+    const guidance = session.waitingForInput
       ? 'Session needs your input. Check the latest message.'
       : continuationState === 'paused' && session.continuationHeld
         ? 'Session paused. Send a message to continue.'
@@ -3144,23 +3158,35 @@ function updateStreamStatus() {
           stalled: 'Session has stalled. Check the latest message.',
           paused: 'Session is paused. Check the latest message.',
         }[continuationState];
+    if (streamWaiting.textContent !== guidance) streamWaiting.textContent = guidance;
     clearInterval(streamStatusTimer);
     streamStatusTimer = null;
     return;
   }
-  streamWaiting.textContent = 'Waiting for first stream update';
-  const { count, lastReceivedAt } = state.getSession().streamStats;
-  streamUpdateCount.textContent = `${count.toLocaleString('en-US')} stream update${count === 1 ? '' : 's'}`;
-  streamUpdateCount.dataset.count = String(count);
-  streamWaiting.hidden = lastReceivedAt !== null;
-  streamLastReceived.hidden = lastReceivedAt === null;
+  const { count, lastReceivedAt } = session.streamStats;
+  if (streamUpdateCount.dataset.count !== String(count)) {
+    streamUpdateCount.textContent = `${count.toLocaleString('en-US')} stream update${count === 1 ? '' : 's'}`;
+    streamUpdateCount.dataset.count = String(count);
+  }
+  const waiting = lastReceivedAt === null;
+  if (waiting && streamWaiting.textContent !== 'Waiting for first stream update') {
+    streamWaiting.textContent = 'Waiting for first stream update';
+  }
+  if (streamWaiting.hidden !== !waiting) streamWaiting.hidden = !waiting;
+  if (streamLastReceived.hidden !== waiting) streamLastReceived.hidden = waiting;
   if (lastReceivedAt !== null) {
     const received = new Date(lastReceivedAt);
-    streamReceivedTime.dateTime = received.toISOString();
-    streamReceivedTime.textContent = received.toLocaleTimeString('en-GB', { hour12: false });
-    streamReceivedTime.title = received.toLocaleString('en-GB', { timeZoneName: 'short' });
-    const seconds = Math.max(0, Math.floor((Date.now() - lastReceivedAt) / 1000));
-    streamReceivedAge.textContent = `(${seconds.toLocaleString('en-US')}s ago)`;
+    const iso = received.toISOString();
+    if (streamReceivedTime.dateTime !== iso) {
+      streamReceivedTime.dateTime = iso;
+      const time = streamClock.format(received);
+      if (streamReceivedTime.textContent !== time) streamReceivedTime.textContent = time;
+      const title = streamTimestamp.format(received);
+      if (streamReceivedTime.title !== title) streamReceivedTime.title = title;
+    }
+    const seconds = Math.max(0, Math.floor((Date.now() - received.getTime()) / 1000));
+    const age = `(${seconds.toLocaleString('en-US')}s ago)`;
+    if (streamReceivedAge.textContent !== age) streamReceivedAge.textContent = age;
   }
   if (streamStatusTimer === null) streamStatusTimer = setInterval(updateStreamStatus, 1000);
 }
@@ -3657,9 +3683,7 @@ messageRenderer.renderWelcome();
 const initialSessionFile = sessionStorage.getItem(selectedSessionKey) || localStorage.getItem(selectedSessionKey);
 if (initialSessionFile) void switchSession(initialSessionFile, { previewOnly: true });
 wsClient.connect();
-sidebar.loadSessions().then(() => {
-  if (isMirrorMode) updateMirrorLiveIndicator();
-});
+sidebar.loadSessions();
 initLauncher();
 
 // Register service worker for PWA

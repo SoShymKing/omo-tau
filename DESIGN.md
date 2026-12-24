@@ -95,7 +95,7 @@ selection. Existing application-wide accessibility debt is outside this change.
 
 
 ## 1. Atmosphere and identity
-Preserve Tau's quiet glass chat interface, compact sidebar, and theme-selected neutral surfaces. This feature extends existing dialog primitives; it does not redesign the application.
+Preserve Tau's quiet glass styling, compact sidebar, and theme-selected neutral surfaces. In the chat scroll path, glass styling means theme fills, not live backdrop sampling. This feature extends existing dialog primitives; it does not redesign the application.
 
 ## 2. Color
 Use the active theme in public/style.css: --bg-solid, --bg-frosted, --bg-glass, --bg-glass-hover, --text-primary, --text-secondary, --border, --border-hover, --accent, --accent-glow. Inline errors use primary text weight for contrast across themes and role=alert for announcement. Never hard-code a feature-specific palette. Night and Clean are the dark/light verification pair.
@@ -361,6 +361,14 @@ Viewport resizing keeps the chat at the bottom while following output.
 It must not resume following or move the reading anchor while manually paused.
 Composer and header padding corrections must not be mistaken for upward reading
 when a sent draft collapses and the first response arrives.
+
+Keep the header, composer, message field, scroll-to-bottom control and transcript
+surfaces, including expanded Activity and history, free of standard and WebKit
+backdrop filters. Use opaque `--bg-solid` for chrome over the transcript, including
+under the scroll-to-bottom hover tint, and keep existing in-flow theme fills.
+Desktop and mobile left session sidebars use opaque `--sidebar-bg` without
+backdrop filtering and retain the synchronized live-dot pulse. Modal glass and
+the separately opened Context Window are unchanged.
 
 ## 18. Hidden file panel containment
 

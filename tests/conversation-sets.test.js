@@ -94,6 +94,69 @@ test.each([true, false])('initial loading completes the displayed set without a 
   expect(gateway.detailRequests).toHaveLength(0);
 });
 
+test('conversation-v1 retains unchanged nodes across acknowledgment and correction', async () => {
+  const entries = [
+    user('older-user', 'Older instruction'), answer('older-answer', 'Older answer'),
+    user('newer-user', 'Newer instruction'), answer('newer-answer', 'Original answer'),
+  ];
+  const offsets = [100, 200, 300, 400];
+  const fileId = 'streaming-test.jsonl';
+  const entryKeys = offsets.map(offset => `${fileId}:${offset}`);
+  await open({
+    entries,
+    history: { before: null, offsets, source: { fileId, endByte: 500 } },
+    conversation: {
+      entryKeys,
+      entrySetKeys: [entryKeys[0], entryKeys[0], entryKeys[2], entryKeys[2]],
+      sets: [0, 2].map(index => ({
+        key: entryKeys[index], partialBefore: false,
+        instruction: { entry: entries[index], entryKey: entryKeys[index], offset: offsets[index] },
+      })),
+    },
+  }, 1000, { previewOnly: true });
+
+  const snapshot = () => {
+    const messages = [...document.querySelectorAll('#messages .conversation-set .message[data-entry-id]')];
+    const previous = window.qaConversationNodes;
+    window.qaConversationNodes = new Map(messages.map(node => [node.dataset.entryId, node]));
+    return {
+      order: messages.map(node => node.dataset.entryId),
+      text: messages.map(node => node.querySelector('.message-content').innerText.trim()),
+      retained: messages.filter(node => node instanceof HTMLElement && previous?.get(node.dataset.entryId) === node)
+        .map(node => node.dataset.entryId),
+      errors: qaErrors,
+    };
+  };
+  const order = entries.map(entry => entry.id);
+  const text = ['Older instruction', 'Older answer', 'Newer instruction', 'Original answer'];
+  expect(await evaluate(snapshot)).toEqual({ order, text, retained: [], errors: [] });
+
+  const ready = () => observe(() => document.querySelector('#session-preview-status').classList.contains('hidden'));
+  const acknowledged = ready();
+  gateway.acknowledge();
+  await acknowledged;
+  const afterAcknowledgment = await evaluate(snapshot);
+
+  const selected = gateway.nextSelection();
+  gateway.disconnect();
+  await selected;
+  // Only the authoritative response changes; its entry ID and stored offset stay the same.
+  entries[3].message.content[0].text = 'Corrected answer';
+  const corrected = ready();
+  gateway.acknowledge();
+  await corrected;
+  const afterCorrection = await evaluate(snapshot);
+
+  expect({ afterAcknowledgment, afterCorrection: { ...afterCorrection,
+    retained: afterCorrection.retained.filter(id => id === 'older-user' || id === 'older-answer'),
+  } }).toEqual({
+    afterAcknowledgment: { order, text, retained: order, errors: [] },
+    afterCorrection: {
+      order, text: [...text.slice(0, -1), 'Corrected answer'], retained: order.slice(0, 2), errors: [],
+    },
+  });
+});
+
 test('real paging keeps whole displayed answers in order across Load and reconnect', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'tau-set-boundary-'));
   const filename = join(directory, 'generated.jsonl');

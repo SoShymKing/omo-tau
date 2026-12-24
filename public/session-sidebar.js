@@ -10,6 +10,8 @@ export class SessionSidebar {
     this.deletionRevision = 0;
     this.activeSessionFile = null;
     this.projects = [];
+    this.liveFiles = new Set();
+    this.lastSessionNames = new Map();
     this.lastUserInputs = new Map();
     this.collapsedProjects = new Set();
     this.searchQuery = '';
@@ -60,6 +62,7 @@ export class SessionSidebar {
       const data = await res.json();
       if (revision !== this.deletionRevision) return this.loadSessions();
       this.projects = data.projects || [];
+      this.lastSessionNames.clear();
       for (const project of this.projects) {
         for (const session of project.sessions) {
           const time = this.lastUserInputs.get(session.filePath);
@@ -108,6 +111,7 @@ export class SessionSidebar {
       if (revision !== this.deletionRevision) return this.fullTextSearch(query);
 
       this._searchResults = data.results || [];
+      this.lastSessionNames.clear();
       this.renderSearchResults();
     } catch (err) {
       console.error('[Sidebar] Search failed:', err);
@@ -136,6 +140,7 @@ export class SessionSidebar {
       const item = document.createElement('div');
       item.className = 'session-item search-result-item';
       item.dataset.filePath = result.filePath;
+      if (this.liveFiles.has(result.filePath)) item.classList.add('mirror-live');
 
       if (result.filePath === this.activeSessionFile) {
         item.classList.add('active');
@@ -235,13 +240,22 @@ export class SessionSidebar {
     this.container.querySelectorAll('.session-item').forEach(el => el.classList.remove('active'));
   }
 
+  setLive(filePath, live) {
+    if (!filePath || this.liveFiles.has(filePath) === live) return;
+    if (live) this.liveFiles.add(filePath);
+    else this.liveFiles.delete(filePath);
+    this.container.querySelectorAll(`.session-item[data-file-path="${CSS.escape(filePath)}"]`)
+      .forEach(item => item.classList.toggle('mirror-live', live));
+  }
+
   updateSessionName(filePath, name) {
-    if (!filePath) return;
+    if (!filePath || (this.lastSessionNames.has(filePath) && this.lastSessionNames.get(filePath) === name)) return;
     let firstMessage = '';
     let changed = false;
     for (const project of this.projects) {
       for (const session of project.sessions) {
         if (session.filePath !== filePath) continue;
+        this.lastSessionNames.set(filePath, name);
         changed ||= session.name !== name;
         session.name = name;
         firstMessage = session.firstMessage || '';
@@ -249,6 +263,7 @@ export class SessionSidebar {
     }
     for (const result of this._searchResults || []) {
       if (result.filePath !== filePath) continue;
+      this.lastSessionNames.set(filePath, name);
       changed ||= result.sessionName !== name;
       result.sessionName = name;
       firstMessage ||= result.firstMessage || '';
@@ -390,6 +405,7 @@ export class SessionSidebar {
   removeSession(filePath) {
     this.deletionRevision++;
     this.closeContextMenu();
+    this.lastSessionNames.delete(filePath);
     this.lastUserInputs.delete(filePath);
     if (this.activeSessionFile === filePath) this.clearActive();
     const keep = session => session.filePath !== filePath;
@@ -465,6 +481,7 @@ export class SessionSidebar {
     const item = document.createElement('div');
     item.className = 'session-item';
     item.dataset.filePath = session.filePath;
+    if (this.liveFiles.has(session.filePath)) item.classList.add('mirror-live');
 
     if (session.filePath === this.activeSessionFile) {
       item.classList.add('active');
