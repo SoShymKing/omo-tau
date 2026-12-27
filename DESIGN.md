@@ -340,6 +340,13 @@ last server receipt time in English. Count message_update and tool_execution_upd
 events, not tokens or transport frames. Reset at agent_start. Restore the
 server-owned values on reload, reconnect and session selection.
 
+During compaction, replace ordinary stream statistics with the count and last
+receipt time of nonempty native `compaction_progress` deltas from the selected
+Tau worker. Label these as compaction updates, not tokens. Do not show summary
+text, count status notices, or show the previous answer's statistics. Until
+the first delta, or on a host without a progress stream, keep `Compacting...`
+without the second row. Restore ordinary stream behavior when compaction ends.
+
 Reuse the toolbar's 11px type, secondary text, 12px gaps and inherited font.
 Use tabular numbers, allow the two fields to wrap, and keep the existing measured
 header clearance for history. Show a waiting label before the first update.

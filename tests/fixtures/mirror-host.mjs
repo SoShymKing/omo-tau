@@ -303,6 +303,11 @@ input.on('line', async line => {
     if (event.samples) compactionSample = { id: event.id, remaining: event.samples };
     return;
   }
+  if (event.type === 'qa_native_events') {
+    for (const item of event.events) console.log(JSON.stringify(item));
+    console.log(`QA_NATIVE_DONE ${event.id}`);
+    return;
+  }
   if (event.type === 'qa_admission_arm') {
     if (event.stage && event.stage !== 'outer') armPosix(event.stage, event.mode);
     else admissionMode = event.mode;

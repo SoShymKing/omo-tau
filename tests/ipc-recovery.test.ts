@@ -1387,6 +1387,55 @@ describe("real Tau IPC recovery", () => {
     }
   }
 
+  test("worker compaction updates count native deltas without forwarding summary text", async () => {
+    await start();
+    const { snapshot } = await openWorker();
+    const sessionId = snapshot.sessionId;
+    const native = async (id: string, events: readonly unknown[]) => {
+      const receipt = `QA_NATIVE_DONE ${id}`;
+      const done = outputLine(receipt);
+      control({ type: "qa_worker_command", sessionId, receipt, command: { type: "qa_native_events", id, events } });
+      await done;
+    };
+    const started = next(message => message.type === "session_status" &&
+      message.sessionId === sessionId && message.isCompacting === true);
+    control({ type: "qa_worker_command", sessionId, command: { type: "qa_host_state", compacting: true } });
+    await started;
+    const leaked: string[] = [];
+    client?.ws?.addEventListener("message", event => {
+      if (String(event.data).includes("private-qa-fragment")) leaked.push(event.type);
+    });
+    const before = Date.now();
+    await native("first", [
+      { type: "compaction_start", reason: "extension" },
+      { type: "compaction_progress", text: "status only" },
+      { type: "compaction_progress", delta: "" },
+      { type: "compaction_progress", delta: "private-qa-fragment" },
+    ]);
+    const restored = await client?.selectSession(sessionFile);
+    expect(restored).toMatchObject({ compactionStats: { count: 1, lastReceivedAt: expect.any(Number) },
+      streamStats: { count: 0, lastReceivedAt: null } });
+    const updated = next(message => message.type === "session_status" && message.sessionId === sessionId &&
+      typeof message.compactionStats === "object" && message.compactionStats !== null &&
+      "count" in message.compactionStats && message.compactionStats.count === 2);
+    await native("second", [{ type: "compaction_progress", delta: "private-qa-fragment" }]);
+    const { compactionStats } = await updated;
+    expect(compactionStats).toEqual({ count: 2, lastReceivedAt: expect.any(Number) });
+    if (!compactionStats || typeof compactionStats !== "object" || !("lastReceivedAt" in compactionStats) ||
+        typeof compactionStats.lastReceivedAt !== "number") {
+      throw new Error("Missing compaction receipt time");
+    }
+    expect(compactionStats.lastReceivedAt).toBeGreaterThanOrEqual(before);
+    expect(compactionStats.lastReceivedAt).toBeLessThanOrEqual(Date.now());
+    // Consecutive compactions can straddle a host sample without ever sampling idle.
+    const cleared = next(message => message.type === "session_status" && message.sessionId === sessionId &&
+      message.isCompacting === true && !message.compactionStats);
+    await native("reset", [{ type: "compaction_end", aborted: true }, { type: "compaction_start" }]);
+    await cleared;
+    expect((await client?.selectSession(sessionFile))?.compactionStats).toBeUndefined();
+    expect(leaked).toEqual([]);
+  }, 20000);
+
   test("recovers silent host end without completing a pending manual compaction", async () => {
     await start(false, false, true);
     const { snapshot } = await openWorker();

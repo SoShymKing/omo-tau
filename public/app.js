@@ -992,7 +992,9 @@ function handleCompactionStart() {
 }
 
 function handleCompactionEnd(event) {
-  state.getSession().isCompacting = false;
+  const session = state.getSession();
+  session.isCompacting = false;
+  session.compactionStats = null;
   const succeeded = !event.aborted && !event.error && !event.skipped && event.accepted !== false;
   const indicator = document.getElementById('compaction-indicator');
   const row = succeeded ? createCompactionHistory(event.summary || event.result?.summary, event.result?.id) : null;
@@ -2645,6 +2647,7 @@ function applyMirrorSync(data) {
   todoPanelRenderer.render(state.todoState, session.todoExpanded);
   session.isStreaming = !!data.isStreaming;
   session.isCompacting = !!data.isCompacting;
+  session.compactionStats = data.compactionStats ?? null;
   session.activeWakeSources = !!data.activeWakeSources;
   session.hasPendingMessages = !!data.hasPendingMessages;
   session.waitingForInput = !!data.waitingForInput;
@@ -2801,6 +2804,7 @@ function updateSessionStatus(data, flush = true) {
   session.status = data.status;
   session.isStreaming = !!data.isStreaming;
   session.isCompacting = !!data.isCompacting;
+  session.compactionStats = data.compactionStats ?? null;
   session.activeWakeSources = !!data.activeWakeSources;
   session.hasPendingMessages = !!data.hasPendingMessages;
   session.waitingForInput = !!data.waitingForInput;
@@ -3135,7 +3139,9 @@ function updateStreamStatus() {
   const session = state.getSession();
   const continuationState = session?.continuationState || (session?.continuationHeld ? 'paused' : null);
   const attention = !state.isStreaming && !session?.isCompacting && (session?.waitingForInput || continuationState);
-  const active = canSend() && (state.isStreaming || session?.activeWakeSources || attention);
+  // During compaction the previous answer's receipts are not progress.
+  const active = canSend() && (session?.isCompacting
+    ? !!session.compactionStats : state.isStreaming || session?.activeWakeSources || attention);
   if (streamStatus.hidden !== !active) streamStatus.hidden = !active;
   streamWaiting.classList.toggle('continuation-guidance', !!attention);
   if (!active) {
@@ -3163,10 +3169,12 @@ function updateStreamStatus() {
     streamStatusTimer = null;
     return;
   }
-  const { count, lastReceivedAt } = session.streamStats;
-  if (streamUpdateCount.dataset.count !== String(count)) {
-    streamUpdateCount.textContent = `${count.toLocaleString('en-US')} stream update${count === 1 ? '' : 's'}`;
+  const { count, lastReceivedAt } = session.isCompacting ? session.compactionStats : session.streamStats;
+  const kind = session.isCompacting ? 'compaction' : 'stream';
+  if (streamUpdateCount.dataset.count !== String(count) || streamUpdateCount.dataset.kind !== kind) {
+    streamUpdateCount.textContent = `${count.toLocaleString('en-US')} ${kind} update${count === 1 ? '' : 's'}`;
     streamUpdateCount.dataset.count = String(count);
+    streamUpdateCount.dataset.kind = kind;
   }
   const waiting = lastReceivedAt === null;
   if (waiting && streamWaiting.textContent !== 'Waiting for first stream update') {
