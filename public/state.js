@@ -92,6 +92,7 @@ export class StateManager {
         isStreaming: false, isCompacting: false, activeWakeSources: false, hasPendingMessages: false, awaitingPrompt: false,
         waitingForInput: false, continuationHeld: false, continuationState: null,
         streamStats: { count: 0, lastReceivedAt: null },
+        compactionStats: null,
         questions: new Map(), questionControl: { supported: false },
         questionRoute: null, questionsReady: false,
         todoExpanded: false,

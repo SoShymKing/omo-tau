@@ -164,6 +164,8 @@ type GatewayDiscovery = {
 };
 type TauRuntime = {
   workerInstance: string;
+  nativeInputs: WeakMap<ChildProcess, NativeInput>;
+  pendingCompactionUpdates: Set<ChildProcess>;
   scope: AsyncResource;
   server: http.Server | null;
   wss: WebSocketServer | null;
@@ -212,6 +214,7 @@ declare global {
 // belongs to the process, and all long-lived resources inherit this scope.
 const runtime: TauRuntime = globalThis.__tauMirrorRuntime ??= {
   workerInstance: randomUUID(),
+  nativeInputs: new WeakMap(), pendingCompactionUpdates: new Set(),
   scope: new AsyncResource("tau-gateway"),
   server: null, wss: null, ipcServer: null, peer: null, discovery: null,
   discoveryWatch: null, heartbeat: null, reconnectTimer: null,
@@ -223,6 +226,8 @@ const runtime: TauRuntime = globalThis.__tauMirrorRuntime ??= {
 };
 runtime.workerInstance ??= randomUUID();
 runtime.deleting ??= new Set();
+runtime.nativeInputs ??= new WeakMap();
+runtime.pendingCompactionUpdates ??= new Set();
 const DISCOVERY_FILE = path.join(INSTANCES_DIR, "gateway.lock");
 const IPC_NAME = createHash("sha256").update(path.resolve(INSTANCES_DIR)).digest("hex").slice(0, 20);
 const IPC_PATH = process.platform === "win32"
@@ -512,6 +517,7 @@ export default function (pi: ExtensionAPI) {
     }));
   }
   const clients = runtime.clients;
+  const { nativeInputs, pendingCompactionUpdates } = runtime;
   let latestCtx: ExtensionContext | null = null;
   let startRevision = 0;
   const epoch = randomUUID();
@@ -640,6 +646,8 @@ export default function (pi: ExtensionAPI) {
       status: session.connected ? "ready" : "disconnected",
       isStreaming: session.snapshot.isStreaming,
       isCompacting: session.snapshot.isCompacting,
+      compactionStats: session.connected && session.snapshot.isCompacting && session.child
+        ? nativeInputs.get(session.child)?.compactionStats : undefined,
       hasPendingMessages: session.snapshot.hasPendingMessages,
       activeWakeSources: session.snapshot.activeWakeSources === true,
       streamStats: session.snapshot.streamStats,
@@ -782,6 +790,8 @@ export default function (pi: ExtensionAPI) {
       }
       return {
         ...message, sessionId: session.sessionId,
+        ...(message.type === "mirror_sync" && message.isCompacting && nativeInput
+          ? { compactionStats: nativeInput.compactionStats } : {}),
         ...(useNative && command.type === "get_state" && message.success === true && isObject(message.data)
           ? { data: { ...message.data, autoCompactionSupported: true } } : {}),
       };
@@ -1129,7 +1139,7 @@ export default function (pi: ExtensionAPI) {
       stdio: ["pipe", "pipe", "pipe"],
     }));
     runtime.children.set(nonce, child);
-    const input = new NativeInput(child);
+    const input = new NativeInput(child, () => pendingCompactionUpdates.add(child));
     nativeInputs.set(child, input);
     const ownershipReady = runtime.ownership.track(child, policy, input);
     let diagnostics = "";
@@ -1156,6 +1166,7 @@ export default function (pi: ExtensionAPI) {
         resolve(session);
       } });
       child.once("exit", (code: number | null) => {
+        pendingCompactionUpdates.delete(child);
         const startup = runtime.starting.get(nonce);
         if (startup) fail(`Chat process exited (${code}): ${diagnostics || "No startup diagnostics"}`);
         void closeWorker(child, false).catch(reportWorkerCleanup).finally(() => {
@@ -1266,8 +1277,6 @@ export default function (pi: ExtensionAPI) {
       runtime.deleting.delete(key);
     }
   }
-
-  const nativeInputs = new WeakMap<ChildProcess, NativeInput>();
 
   // ═══════════════════════════════════════
   // Helper: send to one client
@@ -3291,6 +3300,15 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
         if (compactionTimer) clearInterval(compactionTimer);
         compactionTimer = null;
         return;
+      }
+      // Batch native receipts on the existing sampling clock, without reading
+      // session history or sending a frame per delta.
+      if (pendingCompactionUpdates.size) {
+        for (const session of runtime.sessions.values()) {
+          if (session.connected && session.snapshot.isCompacting && session.child &&
+              pendingCompactionUpdates.has(session.child)) announceSession(session);
+        }
+        pendingCompactionUpdates.clear();
       }
       const active = hostIsCompacting(latestCtx);
       if (active === undefined || active === hostCompactionActive) return;

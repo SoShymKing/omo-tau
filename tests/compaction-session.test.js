@@ -121,6 +121,34 @@ test.each([390, 1440])('restores compaction from status without a start event at
   expect(await view.evaluate(`document.querySelector('#abort-btn').classList.contains('hidden')`)).toBe(false);
 });
 
+test('compaction receipt counts stay separate from the running answer across selection and idle', async () => {
+  await open();
+  const answer = { count: 2, lastReceivedAt: Date.now() - 30000 };
+  const progress = { count: 2, lastReceivedAt: Date.now() };
+  const stats = () => view.evaluate(`({
+    hidden: document.querySelector('#stream-status').hidden,
+    count: document.querySelector('#stream-update-count').textContent,
+    time: document.querySelector('#stream-received-time').dateTime,
+  })`);
+  await select({ ...first, isStreaming: true, streamStats: answer });
+  gateway.sendStatus({ isCompacting: true, isStreaming: true });
+  await deliver([]);
+  expect((await stats()).hidden).toBe(true);
+
+  gateway.sendStatus({ isCompacting: true, isStreaming: false, compactionStats: progress });
+  await deliver([]);
+  const received = { hidden: false, count: '2 compaction updates', time: new Date(progress.lastReceivedAt).toISOString() };
+  expect(await stats()).toEqual(received);
+  await select(second);
+  expect((await stats()).hidden).toBe(true);
+  await select({ ...first, isCompacting: true, streamStats: answer, compactionStats: progress });
+  expect(await stats()).toEqual(received);
+
+  gateway.sendStatus({ isStreaming: true, isCompacting: false, streamStats: answer });
+  await deliver([]);
+  expect(await stats()).toEqual({ hidden: false, count: '2 stream updates', time: new Date(answer.lastReceivedAt).toISOString() });
+});
+
 test('clears a missed compaction end without claiming success or resetting tokens', async () => {
   // Given a compacting session with known context usage.
   await open();
