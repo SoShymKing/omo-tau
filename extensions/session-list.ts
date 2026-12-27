@@ -26,6 +26,7 @@ type Summary = {
   lines: number;
   users: number;
   answered: boolean;
+  teamMember?: boolean;
 };
 
 function consume(state: Summary, line: string) {
@@ -46,6 +47,11 @@ function consume(state: Summary, line: string) {
       ? entry.timestamp : undefined;
   } else if (entry.type === "session_info") {
     state.name = typeof entry.name === "string" ? entry.name.trim() : undefined;
+  } else if (entry.type === "custom" && entry.customType === "work-custody" && object(entry.data)) {
+    // OMO team members have root sessions. Ignore custody inherited from another session.
+    if (state.id && entry.data.sessionId === state.id && entry.data.source === "senpi-task-member") {
+      state.teamMember = true;
+    }
   } else if (entry.type === "message" && object(entry.message)) {
     if (entry.message.role === "assistant") state.answered = true;
     if (entry.message.role !== "user") return;
@@ -61,7 +67,8 @@ function consume(state: Summary, line: string) {
 }
 
 function visible(state: Summary, live: boolean) {
-  if (!state.id || (!live && state.users <= 1 && state.lines <= 8 && !(state.users && state.answered))) return;
+  if (!state.id || state.teamMember) return;
+  if (!live && state.users <= 1 && state.lines <= 8 && !(state.users && state.answered)) return;
   return {
     id: state.id, timestamp: state.timestamp || "", cwd: state.cwd || null,
     name: state.name || null, firstMessage: state.firstMessage ?? null, lastUserInputAt: state.lastUserInputAt,

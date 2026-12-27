@@ -89,6 +89,27 @@ test("cold and appended list reads are shared; unchanged files consume no body b
   expect(await bytes()).toBe(0);
 });
 
+test("only a team's own member custody hides a saved chat, including after a cached read", async () => {
+  const custody = (sessionId: string, source: string) => JSON.stringify({
+    type: "custom", customType: "work-custody", data: { sessionId, source, kind: "background" },
+  });
+  const member = custody("chat", "senpi-task-member");
+  const quoted = JSON.stringify({ type: "message", message: { role: "user", content: member } });
+  await writeFile(target, [
+    answered("chat", "ordinary"), quoted, custody("chat", "monitor"),
+    custody("other", "senpi-task-member"), "",
+  ].join("\n"));
+  expect(await list()).toMatchObject({ id: "chat", name: "ordinary" });
+
+  await appendFile(target, member + "\n");
+  expect(await list()).toBeUndefined();
+  await appendFile(target, title("finished") + "\n");
+  expect(await list()).toBeUndefined();
+
+  await writeFile(target, answered("replacement", "ordinary"));
+  expect(await list()).toMatchObject({ id: "replacement" });
+});
+
 test("an unfinished UTF-8 title resumes without counting one user message twice", async () => {
   const padding = JSON.stringify({ type: "custom", data: "x".repeat(4096) });
   await writeFile(target, [header("partial"), padding, user(1)].join("\n"));
