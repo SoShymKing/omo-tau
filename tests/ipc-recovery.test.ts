@@ -1197,6 +1197,35 @@ describe("real Tau IPC recovery", () => {
     expect(client?.sessionReady).toBe(true);
   }, 20000);
 
+  test("paste layouts follow live and saved messages without altering host text or other sessions", async () => {
+    await start();
+    const file = path.join(path.dirname(sessionFile), "gateway.jsonl");
+    await client?.selectSession(file, { view: "conversation-v1" });
+    const message = "review\n\n" + "가".repeat(1000) + "\n\n" + "b".repeat(1200);
+    const pasteLengths = [1000, 1200];
+    const live = next(frame => frame.type === "event" && (frame.event as { type: string }).type === "message_start");
+    const ack = next(frame => frame.id === "paste");
+    expect(client?.send({ type: "prompt", id: "paste", origin: "person", message, pasteLengths })).toBe(true);
+    expect(await live).toMatchObject({ event: { message: { pasteLengths } } });
+    expect(await ack).toMatchObject({ success: true });
+    const raw = await readFile(file, "utf8");
+    expect(raw).not.toContain("pasteLengths");
+    const entry = JSON.parse(raw.trim().split("\n").at(-1)!);
+    expect(entry.message.content).toEqual([{ type: "text", text: message }]);
+    const snapshot = await client?.selectSession(file, { view: "conversation-v1" });
+    expect(snapshot.conversation.sets[0].instruction.entry.message.pasteLengths).toEqual(pasteLengths);
+    const history = (name: string) => fetch(`${base}/api/sessions/project/${name}.jsonl`).then(r => r.json());
+    expect((await history("gateway")).entries.at(-1).message.pasteLengths).toEqual(pasteLengths);
+    await writeFile(sessionFile, JSON.stringify(entry) + "\n", { flag: "a" });
+    expect((await history("worker")).entries.at(-1).message.pasteLengths).toBeUndefined();
+
+    const malformed = next(frame => frame.id === "bad-layout");
+    expect(client?.send({ type: "prompt", id: "bad-layout", origin: "person",
+      message: "x".repeat(1100), pasteLengths: [1000] })).toBe(true);
+    expect(await malformed).toMatchObject({ success: true });
+    expect((await history("gateway")).entries.at(-1).message.pasteLengths).toBeUndefined();
+  }, 20000);
+
   test("delivers browser prompts through native RPC so the host can title them", async () => {
     // Given an empty browser-owned worker with host auto-titling enabled.
     await start(false, true);

@@ -155,6 +155,7 @@ export class ConversationSets {
         attachments: Array.isArray(message.content)
           ? message.content.filter(block => ['image', 'file', 'resource_link'].includes(block.type)) : [],
         images: message.images,
+        pasteLengths: message.pasteLengths,
         entryId: entry.id,
         clientMessageId: message.clientMessageId,
       }, true);

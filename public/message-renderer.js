@@ -46,8 +46,7 @@ function assistantText(content) {
   return { rawText: textParts.join('\n'), markdownParts, generatedImages };
 }
 
-// History contains plain prompts, not attachment boundaries. Keep only lengths
-// and a lookup fingerprint in this tab, never a second copy of clipboard data.
+// Older gateways return plain prompts. Retain the tab layout as a fallback.
 const pasteKey = 'tau-paste-layouts';
 const layouts = new Map();
 try {
@@ -75,14 +74,15 @@ export function rememberPastes(sessionId, text, pastes) {
   catch { /* Keep the in-memory layout. */ }
 }
 
-export function splitPastes(sessionId, text) {
+export function splitPastes(sessionId, text, savedLengths) {
   const plain = { instruction: text, pastes: [] };
-  if (!layouts.size || !text || text.length < 1000) return plain;
-  const lengths = layouts.get(layoutKey(sessionId, text));
-  if (!lengths) return plain;
+  if (!text || text.length < 1000) return plain;
+  const lengths = savedLengths ?? (layouts.size && layouts.get(layoutKey(sessionId, text)));
+  if (!Array.isArray(lengths)) return plain;
   const pastes = [];
   let end = text.length;
   for (let i = lengths.length - 1; i >= 0; i--) {
+    if (!Number.isSafeInteger(lengths[i]) || lengths[i] < 1000) return plain;
     const start = end - lengths[i];
     if (start < 0 || (start && text.slice(start - 2, start) !== '\n\n')) return plain;
     pastes.push(text.slice(start, end));
@@ -165,7 +165,7 @@ export class MessageRenderer {
 
     const div = document.createElement('div');
     div.className = `message user${isHistory ? ' history' : ''}`;
-    const { instruction, pastes } = splitPastes(this.getSessionId(), message.content);
+    const { instruction, pastes } = splitPastes(this.getSessionId(), message.content, message.pasteLengths);
     const text = userDisplayText(instruction);
     if (message.entryId) div.dataset.entryId = message.entryId;
     if (message.clientMessageId) div.dataset.clientMessageId = message.clientMessageId;

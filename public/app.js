@@ -1128,7 +1128,7 @@ function handleMessageStart(message) {
       const content = getMessageText(message);
       const attachments = Array.isArray(message.content) ? message.content.filter(block => block.type !== 'text') : [];
       if (content || attachments.length) {
-        renderUserMessage({ content, attachments, clientMessageId });
+        renderUserMessage({ content, attachments, clientMessageId, pasteLengths: message.pasteLengths });
       }
     } else if (conversationSets.enabled) {
       conversationSets.user({ ...message, clientMessageId });
@@ -1592,6 +1592,7 @@ function sendMessage() {
   }
   const message = [instruction, ...session.pastes].filter(Boolean).join('\n\n');
   if (!message && pendingImages.length === 0) return;
+  const pasteLengths = session.pastes.map(text => text.length);
   if (session.pastes.length) {
     rememberPastes(session.sessionId, message, session.pastes);
     session.pastes = [];
@@ -1604,6 +1605,7 @@ function sendMessage() {
     type: 'prompt', origin: 'person', id: wsClient.nextRequestId(), sessionId: session.sessionId,
     clientMessageId: Array.from(crypto.getRandomValues(new Uint32Array(4)), value => value.toString(16)).join('-'),
     message: message || '(see attached image)',
+    ...(pasteLengths.length ? { pasteLengths } : {}),
   };
 
   if (pendingImages.length > 0) {
@@ -1633,7 +1635,7 @@ function sendMessage() {
     session.pendingPrompts.set(cmd.clientMessageId, cmd);
     session.awaitingPrompt = true;
     renderUserMessage({
-      content: cmd.message, images: cmd.images, clientMessageId: cmd.clientMessageId,
+      content: cmd.message, images: cmd.images, clientMessageId: cmd.clientMessageId, pasteLengths: cmd.pasteLengths,
     });
   }
 }
@@ -1642,7 +1644,7 @@ function renderPendingPrompts() {
   const session = state.getSession();
   for (const cmd of session.pendingPrompts.values()) {
     renderUserMessage({
-      content: cmd.message, images: cmd.images, clientMessageId: cmd.clientMessageId,
+      content: cmd.message, images: cmd.images, clientMessageId: cmd.clientMessageId, pasteLengths: cmd.pasteLengths,
     });
     if (cmd.error) messageRenderer.renderError(cmd.error);
     else if (cmd.deliveryUnknown) {
@@ -1679,7 +1681,7 @@ function renderQueuedMessages() {
   }
   queuedMessagesEl.classList.remove('hidden');
   messageQueue.forEach((cmd, i) => {
-    const { instruction, pastes } = splitPastes(cmd.sessionId, cmd.message);
+    const { instruction, pastes } = splitPastes(cmd.sessionId, cmd.message, cmd.pasteLengths);
     const preview = [instruction, ...pastes.map(() => 'Pasted text.txt')].filter(Boolean).join(' · ');
     const el = document.createElement('div');
     el.className = 'queued-msg';
@@ -1721,7 +1723,7 @@ function flushQueue(session = state.getSession()) {
     session.awaitingPrompt = true;
     if (session === state.getSession()) {
       renderUserMessage({
-        content: cmd.message, images: cmd.images, clientMessageId: cmd.clientMessageId,
+        content: cmd.message, images: cmd.images, clientMessageId: cmd.clientMessageId, pasteLengths: cmd.pasteLengths,
       });
       renderQueuedMessages();
     }
@@ -3003,7 +3005,7 @@ function renderSessionHistory(entries, prepend = false, offsets = [], conversati
             if (clientMessageId) element.dataset.clientMessageId = clientMessageId;
           } else {
             messageRenderer.renderUserMessage({
-              content: content || '', attachments, entryId: entry.id, clientMessageId,
+              content: content || '', attachments, entryId: entry.id, clientMessageId, pasteLengths: msg.pasteLengths,
             }, true);
             if (historyKey) target.lastElementChild.dataset.historyKey = historyKey;
           }
