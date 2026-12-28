@@ -4,7 +4,7 @@
 
 import { WebSocketClient } from './websocket-client.js';
 import { StateManager } from './state.js';
-import { MessageRenderer } from './message-renderer.js';
+import { MessageRenderer, pasteCard, rememberPastes, splitPastes } from './message-renderer.js';
 import { ToolCardRenderer } from './tool-card.js';
 import { LazyToolCardRenderer } from './lazy-tool-card.js';
 import { ToolDetailClient } from './tool-details.js';
@@ -1467,14 +1467,24 @@ messageInput.addEventListener('drop', (e) => {
   if (e.dataTransfer.files.length > 0) addAttachments(e.dataTransfer.files);
 });
 
-// Paste images
+// Keep native paste for short edits, inline replacements and slash commands.
 messageInput.addEventListener('paste', (e) => {
   const files = [];
   for (const item of e.clipboardData.items) {
     if (!item.type.startsWith('image/')) continue;
     files.push(item.getAsFile());
   }
-  if (files.length) addAttachments(files);
+  if (files.length) {
+    addAttachments(files);
+    return;
+  }
+  const text = e.clipboardData.getData('text/plain');
+  if (!canSend() || messageInput.selectionStart !== messageInput.value.length ||
+      messageInput.value.trimStart().startsWith('/') || text.length < 1000 ||
+      Array.from(text).length < 1000 || !text.trim()) return;
+  e.preventDefault();
+  state.getSession().pastes.push(text);
+  renderAttachmentPreviews();
 });
 
 function makeRemoveBtn(onClick) {
@@ -1490,9 +1500,23 @@ function renderAttachmentPreviews() {
   saveDraft();
   updateComposerActions();
   imagePreviews.innerHTML = '';
-  const hasAny = pendingImages.length > 0 || pendingFilePaths.length > 0;
+  const pastes = state.getSession()?.pastes || [];
+  const hasAny = pendingImages.length > 0 || pendingFilePaths.length > 0 || pastes.length > 0;
   if (!hasAny) { imagePreviews.classList.add('hidden'); return; }
   imagePreviews.classList.remove('hidden');
+
+  pastes.forEach((text, index) => {
+    const card = document.createElement('div');
+    card.className = 'paste-preview';
+    card.appendChild(pasteCard(text, index));
+    const remove = makeRemoveBtn(() => {
+      pastes.splice(index, 1);
+      renderAttachmentPreviews();
+    });
+    remove.setAttribute('aria-label', `Remove pasted text ${index + 1}`);
+    card.appendChild(remove);
+    imagePreviews.appendChild(card);
+  });
 
   // Binary image chips
   pendingImages.forEach((img, i) => {
@@ -1561,11 +1585,16 @@ function renderAttachmentPreviews() {
 function sendMessage() {
   if (!canSend()) return;
   const session = state.getSession();
-  const message = messageInput.value.trim();
-  if (!message && pendingImages.length === 0) return;
-  if (message.startsWith('/')) {
-    sendSlashCommand(message);
+  const instruction = messageInput.value.trim();
+  if (instruction.startsWith('/')) {
+    sendSlashCommand(instruction);
     return;
+  }
+  const message = [instruction, ...session.pastes].filter(Boolean).join('\n\n');
+  if (!message && pendingImages.length === 0) return;
+  if (session.pastes.length) {
+    rememberPastes(session.sessionId, message, session.pastes);
+    session.pastes = [];
   }
 
   messageInput.value = '';
@@ -1650,11 +1679,13 @@ function renderQueuedMessages() {
   }
   queuedMessagesEl.classList.remove('hidden');
   messageQueue.forEach((cmd, i) => {
+    const { instruction, pastes } = splitPastes(cmd.sessionId, cmd.message);
+    const preview = [instruction, ...pastes.map(() => 'Pasted text.txt')].filter(Boolean).join(' · ');
     const el = document.createElement('div');
     el.className = 'queued-msg';
     el.innerHTML = `
       <span class="queued-msg-label">Queued</span>
-      <span class="queued-msg-text">${escapeHtml(cmd.message)}</span>
+      <span class="queued-msg-text">${escapeHtml(preview)}</span>
       <button class="queued-msg-cancel" title="Cancel">×</button>
     `;
     el.querySelector('.queued-msg-cancel').addEventListener('click', () => {
@@ -1751,7 +1782,7 @@ async function sendSlashCommand(message) {
   const sessionId = wsClient.sessionId;
   const draft = messageInput.value;
   try {
-    if (pendingImages.length || pendingFilePaths.length) throw new Error('Send attachments separately from commands.');
+    if (pendingImages.length || pendingFilePaths.length || session.pastes.length) throw new Error('Send attachments separately from commands.');
     if (message === '/') { openCommandPalette(); return; }
     const [, name, args = ''] = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(message) || [];
     const local = slashCommands.find(cmd => cmd.name === name);
@@ -3155,7 +3186,8 @@ function updateConnectionStatus(status) {
 
 function updateComposerActions() {
   const ready = canSend();
-  const hasContent = messageInput.value.trim().length > 0 || pendingImages.length > 0;
+  const hasContent = messageInput.value.trim().length > 0 || pendingImages.length > 0 ||
+    state.getSession()?.pastes.length > 0;
   const showAbort = (state.isStreaming || state.getSession()?.isCompacting) && !hasContent;
   sendBtn.disabled = !ready || !hasContent;
   abortBtn.disabled = !ready;
