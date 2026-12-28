@@ -168,17 +168,33 @@ function renderQuestions() {
 // The composer is absolutely positioned; reserve its measured height in history.
 const inputArea = document.querySelector('.input-area');
 const main = document.querySelector('.main');
-const composerResizeObserver = new ResizeObserver(() => {
+function updateHistoryInsets() {
   const scrollTop = messagesContainer.scrollTop;
   main.style.setProperty('--composer-height', `${inputArea.getBoundingClientRect().height}px`);
   main.style.setProperty('--header-height', `${document.querySelector('.header').getBoundingClientRect().height}px`);
   // Exclude this layout correction without discarding a user's scroll movement.
   lastScrollTop += messagesContainer.scrollTop - scrollTop;
+}
+const composerResizeObserver = new ResizeObserver(() => {
+  updateHistoryInsets();
   requestRenderScroll();
 });
 composerResizeObserver.observe(inputArea, { box: 'border-box' });
 composerResizeObserver.observe(document.querySelector('.header'), { box: 'border-box' });
-window.addEventListener('resize', requestRenderScroll);
+let viewportWidth = window.innerWidth;
+window.addEventListener('resize', () => {
+  const widthChanged = viewportWidth !== window.innerWidth;
+  viewportWidth = window.innerWidth;
+  const anchor = historyState?.resizeAnchor;
+  if (widthChanged && anchor && !followOutput && !historyState.scrollAnchor) {
+    // A breakpoint change can resize the header before ResizeObserver runs.
+    updateHistoryInsets();
+    const { selector, offset } = anchor;
+    const element = messagesContainer.querySelector(selector);
+    if (element) alignHistoryElement(element, offset);
+  }
+  requestRenderScroll();
+});
 
 // State tracking
 let currentStreamingElement = null;
@@ -421,8 +437,7 @@ async function loadEarlierHistory() {
       const offsets = page.history?.offsets || [];
       const fresh = (page.entries || []).map((entry, index) => ({ entry, index, offset: offsets[index] }))
         .filter(item => item.offset == null || !known.has(item.offset));
-      const height = messagesContainer.scrollHeight;
-      const top = messagesContainer.scrollTop;
+      const bottomGap = messagesContainer.scrollHeight - messagesContainer.clientHeight - messagesContainer.scrollTop;
       const progress = renderSessionHistory(fresh.map(item => item.entry), true, fresh.map(item => item.offset),
         selectConversation(page.conversation, fresh.map(item => item.index)), selected.sessionFile,
         { measureProgress: selected.view !== 'conversation-v1' });
@@ -432,7 +447,15 @@ async function loadEarlierHistory() {
       selected.source = merged.history?.source;
       selected.before = merged.history?.before ?? null;
       selected.conversation = merged.conversation;
-      if (!selected.scrollAnchor) messagesContainer.scrollTop = top + messagesContainer.scrollHeight - height;
+      // Include the load controls in the new layout, then compensate before paint.
+      updateHistoryButton();
+      if (!selected.scrollAnchor) {
+        messagesContainer.scrollTo({
+          top: messagesContainer.scrollHeight - messagesContainer.clientHeight - bottomGap,
+          behavior: 'instant',
+        });
+        lastScrollTop = messagesContainer.scrollTop;
+      }
       if (selected.view === 'conversation-v1') {
         targetKey ??= page.conversation?.entrySetKeys[0] ?? page.conversation?.sets[0]?.key;
         if (selected.conversation?.sets.some(set => set.key === targetKey && !set.partialBefore)) break;
@@ -444,7 +467,6 @@ async function loadEarlierHistory() {
           break;
         }
       }
-      updateHistoryButton();
     }
     selected.loading = false;
     updateHistoryButton();
@@ -483,6 +505,12 @@ function restoreHistoryScrollAnchor() {
     else selected.scrollAnchor = null;
     return;
   }
+  alignHistoryElement(element, offset);
+  selected.resizeAnchor = selected.scrollAnchor;
+  selected.scrollAnchor = null;
+}
+
+function alignHistoryElement(element, offset) {
   const top = Math.max(messagesContainer.getBoundingClientRect().top,
     document.querySelector('.header').getBoundingClientRect().bottom);
   messagesContainer.scrollTo({
@@ -490,7 +518,6 @@ function restoreHistoryScrollAnchor() {
     behavior: 'instant',
   });
   lastScrollTop = messagesContainer.scrollTop;
-  selected.scrollAnchor = null;
 }
 
 let renderFrameId = null;
@@ -709,6 +736,8 @@ window.addEventListener('pageshow', event => {
 
 messagesContainer.addEventListener('scroll', () => {
   const top = messagesContainer.scrollTop;
+  // Keep the original fractional offset across rounded, programmatic scrolls.
+  if (historyState && top !== lastScrollTop) historyState.resizeAnchor = null;
   const distance = messagesContainer.scrollHeight - top - messagesContainer.clientHeight;
   // Collapsing a completed card can clamp the viewport to its new bottom.
   if (top < lastScrollTop && distance > 1) {
@@ -755,6 +784,11 @@ messagesContainer.addEventListener('keydown', event => {
   }
 });
 messagesContainer.addEventListener('scrollend', () => {
+  // A resize event arrives after text reflows. Remember the row while reading,
+  // without measuring the entire history on every scroll frame.
+  if (historyState && !followOutput && !historyState.scrollAnchor && !historyState.resizeAnchor) {
+    historyState.resizeAnchor = captureHistoryScrollAnchor();
+  }
   if (!explicitSmoothScroll) return;
   explicitSmoothScroll = false;
   if (pendingScroll && followOutput) scheduleRender();

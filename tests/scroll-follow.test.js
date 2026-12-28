@@ -20,12 +20,13 @@ const position = () => evaluate(() => {
     errors: window.qaErrors,
   };
 });
-const reading = () => evaluate(() => {
+const reading = (relativeToHeader = false) => evaluate(relative => {
   const top = document.querySelector('.header').getBoundingClientRect().bottom;
   const row = [...document.querySelectorAll('#messages .message')]
     .find(element => element.getBoundingClientRect().bottom > top);
-  return { text: row.querySelector('.message-content').textContent, offset: row.getBoundingClientRect().top };
-});
+  const offset = row.getBoundingClientRect().top - (relative ? top : 0);
+  return { text: row.querySelector('.message-content').textContent, offset };
+}, relativeToHeader);
 
 async function rendered() {
   await evaluate(() => new Promise(resolve => {
@@ -310,6 +311,40 @@ test.each([390, 1440])('preserves paused reading through viewport resizing at wi
   expect(after.writes).toBe(before.writes);
   expect(await reading()).toEqual(anchor);
   expect(after.errors).toEqual([]);
+});
+
+test('keeps the reading anchor when long messages rewrap across viewport widths', async () => {
+  entries.splice(0, entries.length, ...Array.from({ length: 120 }, (_, index) => ({
+    id: `answer-${index}`, type: 'message',
+    message: { role: 'assistant', content: [{ type: 'text', text: `Answer ${index}. ` + 'Reading context. '.repeat(22) }] },
+  })));
+  await open(1440);
+  await scrollToGap(4000);
+  await rendered();
+  const before = await reading(true);
+  const checkAnchor = async () => {
+    const after = await reading(true);
+    expect(after.text).toBe(before.text);
+    expect(Math.abs(after.offset - before.offset)).toBeLessThanOrEqual(1);
+  };
+  const resize = async width => {
+    await view.cdp('Emulation.setDeviceMetricsOverride', {
+      width, height: 844, deviceScaleFactor: 1, mobile: false,
+    });
+    await rendered();
+  };
+  for (const width of [600, 1440]) {
+    await resize(width);
+    await checkAnchor();
+  }
+  const selection = gateway.nextSelection();
+  gateway.disconnect();
+  await resize(600);
+  await selection;
+  gateway.acknowledge();
+  await ready();
+  await checkAnchor();
+  expect((await position()).errors).toEqual([]);
 });
 
 test.each([390, 1440])('contains hidden math within the chat scrollport at width %i', async width => {
