@@ -22,7 +22,7 @@ Tau connects to your running OMO session and gives you a second view in the brow
 
 ## OMO integration
 
-Tau runs as an OMO extension, with a shared session gateway, workspace chat workers, and browser question forms. Session management and question forms use OMO's APIs; the connected OMO version must support those APIs to expose the corresponding features.
+Tau runs as an OMO extension, with a shared session gateway, workspace chat workers, and browser question forms. Session management and question forms use OMO's APIs; the connected OMO version must support those APIs to expose the corresponding features. No custom OMO patch is required.
 
 Tau can access and control your OMO session and local files. The default bind address is `0.0.0.0`, and authentication is optional. Use `TAU_HOST=127.0.0.1` for local-only access, or configure authentication before allowing other devices to connect. Do not expose it directly to the public internet.
 
@@ -88,7 +88,14 @@ Type `/qr` in the terminal to show a QR code and scan it to access via your phon
 - Single-choice and multiple-choice answers, custom text, and optional comments
 - Submit or cancel a request from the browser; resolved requests disappear from the panel
 - Answer drafts stay with their session when switching chats or reconnecting
-- Sessions without question-control support can still use ordinary chat
+- Unsupported question controls stay hidden without disabling ordinary chat
+
+Tau chat workers use OMO's stdio RPC and can recover live pending questions from
+worker state. Tau tracks live terminal questions from OMO events rather than
+recovering them from a terminal snapshot, and sends answers through the local
+terminal control endpoint. In OMO 5.1.116 that endpoint can answer asynchronous
+questions, but not blocking prompts. Use the terminal for blocking prompts when
+the optional legacy question API is unavailable or cannot answer them.
 
 ### Slash commands
 - Type a command directly in the message box, or open **Commands** beside it.

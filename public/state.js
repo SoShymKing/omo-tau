@@ -146,6 +146,8 @@ export class StateManager {
         session.questionRoute?.sessionId !== route.sessionId ||
         session.questionRoute.epoch !== route.epoch) return false;
     if (event.type === 'question_opened') {
+      // An endpoint can become available after the initial session snapshot.
+      session.questionControl.supported = true;
       const previous = session.questions.get(event.question.requestId);
       session.questions.set(event.question.requestId, {
         question: structuredClone(event.question),

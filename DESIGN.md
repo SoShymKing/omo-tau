@@ -223,6 +223,33 @@ Accepted debt: no application-wide layout, typography, modal or accessibility
 redesign; existing unrelated UI remains unchanged. Component and integrated-page
 proof use the actual production renderer in Night/Clean, desktop/mobile.
 
+### Question transports
+
+- **Chat worker (stdio RPC):** Probe `get_protocol_info` and register the
+  `question` capability with `set_client_info` when supported. Track
+  `extension_ui_request` frames with `method: "question"`, plus `question_updated` and
+  `question_resolved`. Recover live questions from `get_state.pendingQuestions`
+  without overwriting newer events. Map the browser's `requestId` to the native
+  frame's `id` and keep native reply handles and receipts out of browser state.
+- **Live terminal:** Track `ask-user:asked` and `ask-user:closed` on the
+  owning OMO process. There is no terminal pending-state replay in Tau; browser
+  reconnect can restore only questions the owner still tracks.
+  Discover the registered local `tui_control` endpoint and verify the
+  owning process and session before sending the live question's `requestId` as
+  `uiRequestId`. In OMO 5.1.116 the endpoint's pending registry includes
+  asynchronous questions, not the blocking overlay. Only an explicit
+  `unknown_request` or `unknown_extension_ui_request` refusal for a live blocking
+  question allows fallback to the optional legacy `ctx.questions` API, which
+  must confirm the same request is still pending. If the fallback cannot answer
+  the prompt, use the terminal.
+
+Both official paths use `extension_ui_response` with a separate correlation `id`
+and target `uiRequestId`. Send `answers` (question IDs mapped to
+`{ selected: string[], text?: string }`) with an optional `comment`, or
+`cancelled: true`. Add an `answerId` only if the host advertises
+`ui_answer_ledger`. A missing terminal reply after a write leaves delivery
+unconfirmed; do not resend automatically. Neither path requires a custom OMO patch.
+
 ## 12. Earlier session history
 
 Show a native "Load earlier messages" button above the oldest loaded entry.
