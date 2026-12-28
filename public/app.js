@@ -437,8 +437,7 @@ async function loadEarlierHistory() {
       const offsets = page.history?.offsets || [];
       const fresh = (page.entries || []).map((entry, index) => ({ entry, index, offset: offsets[index] }))
         .filter(item => item.offset == null || !known.has(item.offset));
-      const height = messagesContainer.scrollHeight;
-      const top = messagesContainer.scrollTop;
+      const bottomGap = messagesContainer.scrollHeight - messagesContainer.clientHeight - messagesContainer.scrollTop;
       const progress = renderSessionHistory(fresh.map(item => item.entry), true, fresh.map(item => item.offset),
         selectConversation(page.conversation, fresh.map(item => item.index)), selected.sessionFile,
         { measureProgress: selected.view !== 'conversation-v1' });
@@ -448,7 +447,15 @@ async function loadEarlierHistory() {
       selected.source = merged.history?.source;
       selected.before = merged.history?.before ?? null;
       selected.conversation = merged.conversation;
-      if (!selected.scrollAnchor) messagesContainer.scrollTop = top + messagesContainer.scrollHeight - height;
+      // Include the load controls in the new layout, then compensate before paint.
+      updateHistoryButton();
+      if (!selected.scrollAnchor) {
+        messagesContainer.scrollTo({
+          top: messagesContainer.scrollHeight - messagesContainer.clientHeight - bottomGap,
+          behavior: 'instant',
+        });
+        lastScrollTop = messagesContainer.scrollTop;
+      }
       if (selected.view === 'conversation-v1') {
         targetKey ??= page.conversation?.entrySetKeys[0] ?? page.conversation?.sets[0]?.key;
         if (selected.conversation?.sets.some(set => set.key === targetKey && !set.partialBefore)) break;
@@ -460,7 +467,6 @@ async function loadEarlierHistory() {
           break;
         }
       }
-      updateHistoryButton();
     }
     selected.loading = false;
     updateHistoryButton();

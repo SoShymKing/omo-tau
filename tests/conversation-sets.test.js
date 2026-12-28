@@ -446,6 +446,48 @@ test('switching sessions discards a held earlier page and its local loading stat
   }))).toEqual({ answers: ['Other answer'], loading: false, errors: [] });
 });
 
+test.each([true, false])('keeps the bottom distance on the first frame of prepended history, automatic=%s', async automatic => {
+  const gate = Promise.withResolvers();
+  const old = user('old', 'Previous question');
+  const earlier = [old, ...Array.from({ length: 40 }, (_, i) => answer(`old-${i}`, `Earlier answer ${i}`))];
+  const keys = earlier.map(() => 'old');
+  const sets = [definition('old', old)];
+  const entries = [answer('latest-answer', 'Latest answer')];
+  if (automatic) {
+    earlier.push(instruction);
+    keys.push('latest');
+    sets.push(definition('latest', instruction));
+  } else {
+    entries.unshift(instruction);
+    for (let i = 0; i < 40; i++) entries.push(answer(`recent-${i}`, `Recent answer ${i}`));
+  }
+  await open({
+    ...page(entries, 'older', automatic),
+    historyGate: () => gate.promise,
+    historyPages: { older: { entries: earlier, history: { before: null },
+      conversation: metadata(earlier, keys, sets) } },
+  });
+  await observe(() => document.querySelector('[data-entry-id="latest-answer"]'));
+  const before = await evaluate(automatic => new Promise(resolve => requestAnimationFrame(() => {
+    const root = document.getElementById('messages');
+    if (!automatic) root.scrollTo({ top: 0, behavior: 'instant' });
+    const gap = () => root.scrollHeight - root.clientHeight - root.scrollTop;
+    window.firstHistoryFrame = new Promise(done => {
+      const observer = new MutationObserver(() => {
+        if (!root.querySelector('[data-entry-id="old-0"]')) return;
+        observer.disconnect();
+        requestAnimationFrame(() => done(gap()));
+      });
+      observer.observe(root, { childList: true, subtree: true });
+    });
+    resolve(gap());
+    if (!automatic) root.querySelector('.history-load').click();
+  })), automatic);
+  gate.resolve();
+  const after = await view.evaluate('window.firstHistoryFrame');
+  expect(Math.abs(after - before)).toBeLessThanOrEqual(1);
+});
+
 test('retains the sidecar instruction once while extending its set and adding an older set', async () => {
   const older = Promise.withResolvers();
   const entries = [call, answer('latest-answer', 'Latest answer')];
