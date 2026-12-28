@@ -27,6 +27,8 @@ import QRCode from "qrcode";
 import { HistoryWindow, HistoryCursorError, checkHistoryPath, fileSource, readHistoryPage,
   resolveSnapshotHistory } from "./session-history";
 import { NativeInput } from "./native-input";
+import { answerRefusal, isQuestion, terminalResult, type Question } from "./session-questions";
+import { terminalQuestions } from "./terminal-questions";
 import { generatedImageRequest, resolveGeneratedImage } from "./generated-image";
 import { prepareDeletion, SessionDeleteError } from "./session-deletion";
 import { WorkerOwnership, workerLaunchPolicy } from "./worker-ownership";
@@ -109,20 +111,6 @@ const INSTANCES_DIR = path.join(USER_HOME, ".omo", "tau-instances");
 
 type JsonObject = Record<string, unknown>;
 type Reply = (message: JsonObject) => void;
-type QuestionSnapshot = JsonObject & { readonly requestId: string };
-type QuestionControl = {
-  readonly getPending: () => readonly QuestionSnapshot[];
-  readonly respond: (input: {
-    readonly requestId: string;
-    readonly answers: unknown;
-    readonly comment: unknown;
-    readonly cancelled: unknown;
-  }) => { readonly success: true; readonly requestId: string; readonly outcome: string } |
-    { readonly success: false; readonly error: string };
-};
-function hasQuestionControl(value: unknown): value is QuestionControl {
-  return isObject(value) && typeof value.getPending === "function" && typeof value.respond === "function";
-}
 type Snapshot = JsonObject & {
   type: "mirror_sync";
   sessionFile: string;
@@ -145,6 +133,7 @@ type LiveSession = {
   pending: number;
   idleTimer: NodeJS.Timeout | null;
   child: ChildProcess | null;
+  nativeQuestions?: readonly Question[];
   startedAt: string;
 };
 type ClientSelection = {
@@ -195,6 +184,7 @@ type TauRuntime = {
   }>;
   local: {
     readonly epoch: string;
+    receiveQuestions: (frame: JsonObject) => void;
     metadata: () => Pick<Snapshot, "cwd" | "sessionFile"> & { model: unknown; thinkingLevel: string };
     register: (ready?: () => void) => void;
     disconnect: () => void;
@@ -540,10 +530,10 @@ export default function (pi: ExtensionAPI) {
   let toolGeneration = 0;
   const recentMessages: JsonObject[] = [];
   const wakeSources = new Map<string, number>();
-  let questionOwner: { readonly ctx: ExtensionContext; readonly sessionId: string; readonly file: string } | null = null;
-  // Attribution only: the runtime facade owns pending state and all settlement.
-  const questionIds = new Set<string>();
-  const openedQuestionIds = new Set<string>();
+  let questionOwner: { readonly sessionId: string; readonly file: string } | null = null;
+  const questions = new Map<string, Question>();
+  const discovering = new Set<string>();
+  let questionsSupported = false;
   const agents = observeAgents(pi.events, () => {
     if (!latestCtx || (runtime.local && runtime.local.epoch !== epoch)) return null;
     return { sessionId: latestCtx.sessionManager.getSessionId(),
@@ -562,14 +552,10 @@ export default function (pi: ExtensionAPI) {
     return compactionActive ?? hostIsCompacting(ctx) ?? false;
   }
 
-  function questionControl(): QuestionControl | null {
-    const owner = questionOwner;
-    if (!owner || runtime.local?.epoch !== epoch ||
-        owner.ctx.sessionManager.getSessionId() !== owner.sessionId ||
-        owner.ctx.sessionManager.getSessionFile() !== owner.file ||
-        latestCtx?.sessionManager.getSessionId() !== owner.sessionId ||
-        latestCtx.sessionManager.getSessionFile() !== owner.file) return null;
-    return "questions" in owner.ctx && hasQuestionControl(owner.ctx.questions) ? owner.ctx.questions : null;
+  function ownsQuestions() {
+    return questionOwner !== null && runtime.local?.epoch === epoch &&
+      latestCtx?.sessionManager.getSessionId() === questionOwner.sessionId &&
+      latestCtx.sessionManager.getSessionFile() === questionOwner.file;
   }
 
   function currentSession(ctx: ExtensionContext) {
@@ -585,45 +571,65 @@ export default function (pi: ExtensionAPI) {
     } };
   }
 
-  function pendingQuestionState() {
-    const control = questionControl();
-    const pendingQuestions = control ? control.getPending() : [];
-    for (const question of pendingQuestions) questionIds.add(question.requestId);
-    return { pendingQuestions, questionControl: { supported: control !== null } };
-  }
-
   const projectSession = sessionProjection();
 
   function questionState(ctx: ExtensionContext, lifecycle: ReturnType<typeof lifecycleState>) {
-    const state = pendingQuestionState();
+    const supported = questionsSupported && ownsQuestions();
+    const pendingQuestions = supported ? [...questions.values()] : [];
     const continuationHeld = "engineTurnsHeld" in ctx &&
       typeof ctx.engineTurnsHeld === "function" && ctx.engineTurnsHeld() === true;
-    return { ...state, continuationHeld, continuationState: lifecycle.continuationState,
-      waitingForInput: state.pendingQuestions.length > 0 || lifecycle.lifecycleWaiting };
+    return { pendingQuestions, questionControl: { supported }, continuationHeld,
+      continuationState: lifecycle.continuationState,
+      waitingForInput: pendingQuestions.length > 0 || lifecycle.lifecycleWaiting };
+  }
+
+  function openQuestion(question: Question) {
+    const previous = questions.get(question.requestId);
+    questions.set(question.requestId, question);
+    if (!previous || previous.deadlineAtMs !== question.deadlineAtMs) {
+      broadcast({ type: "event", event: { type: "question_opened", question } });
+    }
+  }
+
+  function closeQuestion(requestId: string, outcome: unknown) {
+    discovering.delete(requestId);
+    if (questions.delete(requestId)) {
+      broadcast({ type: "event", event: { type: "question_resolved", requestId, outcome } });
+    }
+  }
+
+  // Only the authenticated gateway delivers worker question frames. Publishing
+  // here keeps them on the same epoch/sequence clock as the mirror snapshot.
+  function receiveQuestions(frame: JsonObject) {
+    if (!process.env.TAU_WORKER_NONCE || !ownsQuestions() || frame.epoch !== epoch ||
+        frame.file !== questionOwner?.file || !Array.isArray(frame.pendingQuestions)) return;
+    questionsSupported = frame.supported === true;
+    const pending = questionsSupported ? frame.pendingQuestions.filter(isQuestion) : [];
+    const ids = new Set(pending.map(question => question.requestId));
+    for (const id of questions.keys()) if (!ids.has(id)) closeQuestion(id, frame.outcome);
+    for (const question of pending) openQuestion(question);
   }
 
   const unsubscribeQuestionAsked = pi.events.on("ask-user:asked", (value: unknown) => {
     const owner = questionOwner;
-    if (!owner || !isObject(value) || !isObject(value.ctx) || !isObject(value.ctx.sessionManager) ||
+    if (process.env.TAU_WORKER_NONCE || !owner || !ownsQuestions() ||
+        !isObject(value) || !isObject(value.ctx) || !isObject(value.ctx.sessionManager) ||
         typeof value.ctx.sessionManager.getSessionId !== "function" ||
         typeof value.ctx.sessionManager.getSessionFile !== "function" ||
         value.ctx.sessionManager.getSessionId() !== owner.sessionId ||
         value.ctx.sessionManager.getSessionFile() !== owner.file ||
-        !isObject(value.request) || typeof value.request.requestId !== "string") return;
-    const requestId = value.request.requestId;
-    const question = pendingQuestionState().pendingQuestions.find(item => item.requestId === requestId);
-    if (question && !openedQuestionIds.has(requestId)) {
-      openedQuestionIds.add(requestId);
-      broadcast({ type: "event", event: { type: "question_opened", question } });
-    }
+        !isQuestion(value.request)) return;
+    const question = value.request;
+    discovering.add(question.requestId);
+    void terminalQuestions(PI_AGENT_DIR, owner.sessionId, owner.file).then(control => {
+      if (owner !== questionOwner || !discovering.delete(question.requestId) || !control || !ownsQuestions()) return;
+      questionsSupported = true;
+      openQuestion(question);
+    });
   });
   const unsubscribeQuestionClosed = pi.events.on("ask-user:closed", (value: unknown) => {
-    if (!isObject(value) || typeof value.requestId !== "string" || typeof value.status !== "string" ||
-        !questionIds.has(value.requestId) || !questionControl()) return;
-    if (pendingQuestionState().pendingQuestions.some(item => item.requestId === value.requestId)) return;
-    questionIds.delete(value.requestId);
-    openedQuestionIds.delete(value.requestId);
-    broadcast({ type: "event", event: { type: "question_resolved", requestId: value.requestId, outcome: value.status } });
+    if (!process.env.TAU_WORKER_NONCE && isObject(value) && typeof value.requestId === "string" &&
+        typeof value.status === "string" && ownsQuestions()) closeQuestion(value.requestId, value.status);
   });
 
   function closeWorker(child: ChildProcess, graceful = true) {
@@ -670,7 +676,8 @@ export default function (pi: ExtensionAPI) {
     const state = session.snapshot;
     return session.kind === "worker" && session.child && session.connected &&
       !session.pending && !state.isStreaming && !state.isCompacting && !state.hasPendingMessages &&
-      !state.activeWakeSources && !state.waitingForInput && !state.continuationHeld && !state.continuationState;
+      !state.activeWakeSources && !state.waitingForInput && !session.nativeQuestions?.length &&
+      !state.continuationHeld && !state.continuationState;
   }
 
   function canEvict(session: LiveSession) {
@@ -762,7 +769,9 @@ export default function (pi: ExtensionAPI) {
     const useNative = nativeInput && (command.type === "prompt" || command.type === "steer" ||
       command.type === "follow_up" || command.type === "get_state" || command.type === "set_auto_compaction");
     const ownedCommand = { ...command, ownerEpoch: session.snapshot.epoch, ownerFile: session.sessionFile };
-    const response = useNative
+    const response = command.type === "answer_question" && session.kind === "worker"
+      ? answerWorker(session, command)
+      : useNative
       ? nativeInput.send({
         ...command,
         ...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior || "steer" } : {}),
@@ -799,6 +808,18 @@ export default function (pi: ExtensionAPI) {
       if (operational) session.pending--;
       reevaluateIdle(session);
     });
+  }
+
+  async function answerWorker(session: LiveSession, command: JsonObject): Promise<JsonObject> {
+    const child = session.child;
+    const input = child && nativeInputs.get(child);
+    const socket = session.socket;
+    const current = () => session.connected && session.socket === socket && session.child === child &&
+      session.snapshot.epoch === command.epoch &&
+      runtime.sessions.get(fileKey(session.sessionFile)) === session && !runtime.deleting.has(fileKey(session.sessionFile));
+    const refusal = input ? answerRefusal(session.nativeQuestions ?? [], command) : "question_control_unsupported";
+    if (refusal || !input) return { type: "response", command: "answer_question", id: command.id, success: false, error: refusal };
+    return input.answerQuestion(command, current);
   }
 
   async function routeCommand(command: JsonObject) {
@@ -995,6 +1016,16 @@ export default function (pi: ExtensionAPI) {
         clearTimeout(authenticated);
         sendFrame(socket, { type: "registered", sessionId: session.sessionId, epoch: snapshot.epoch });
         if (nonce) {
+          const owner = session;
+          const child = owner.child;
+          if (!child) throw new Error("Missing worker");
+          nativeInputs.get(child)?.watchQuestions(state => {
+            if (!owner.connected || owner.socket !== socket || owner.child !== child ||
+                owner.snapshot.epoch !== snapshot.epoch || runtime.sessions.get(fileKey(snapshot.sessionFile)) !== owner) return;
+            owner.nativeQuestions = state.pendingQuestions;
+            sendFrame(socket, { type: "worker_questions", epoch: snapshot.epoch, file: snapshot.sessionFile, ...state });
+            reevaluateIdle(owner);
+          }, snapshot.sessionFile);
           runtime.starting.get(nonce)?.resolve(session);
           runtime.starting.delete(nonce);
         }
@@ -1068,6 +1099,8 @@ export default function (pi: ExtensionAPI) {
         if (runtime.peer !== socket || (typeof frame.epoch === "string" && runtime.local?.epoch !== frame.epoch)) return;
         runtime.localSessionId = frame.sessionId;
         console.log(`[Mirror] Session registered with Tau gateway (PID ${discovery.pid}); no new server started.`);
+      } else if (frame.type === "worker_questions" && runtime.peer === socket) {
+        runtime.local?.receiveQuestions(frame);
       } else if (frame.type === "command" && typeof frame.requestId === "string" && isObject(frame.command)) {
         const requestId = frame.requestId;
         if (!runtime.local) throw new Error("Session is being replaced");
@@ -1129,6 +1162,8 @@ export default function (pi: ExtensionAPI) {
       TAU_GATEWAY_TOKEN: discovery.token,
       TAU_GATEWAY_PID: String(process.pid),
       TAU_WORKER_NONCE: nonce,
+      // A resumed session may ask before the first prompt or capability handshake.
+      SENPI_RPC_CLIENT_CAPABILITIES: [process.env.SENPI_RPC_CLIENT_CAPABILITIES, "question"].filter(Boolean).join(","),
     };
     delete env.PI_SUBAGENT_CHILD;
     delete env.TAU_WORKSPACE_CHILD;
@@ -1808,29 +1843,26 @@ export default function (pi: ExtensionAPI) {
       switch (command.type) {
         case "answer_question": {
           const input: JsonObject = command;
-          let refusal: string | null = null;
-          if (typeof input.sessionId !== "string" || input.sessionId !== runtime.localSessionId ||
-              runtime.local?.epoch !== epoch || !questionOwner ||
-              ctx?.sessionManager.getSessionId() !== questionOwner.sessionId ||
-              ctx.sessionManager.getSessionFile() !== questionOwner.file) refusal = "unknown_owner";
-          else if (input.epoch !== epoch) refusal = "stale_epoch";
-          const control = questionControl();
-          if (!refusal && !control) refusal = "question_control_unsupported";
-          if (!refusal && (typeof input.requestId !== "string" || !input.requestId ||
-              (input.cancelled !== undefined && typeof input.cancelled !== "boolean") ||
-              (input.cancelled !== true && (!isObject(input.answers) ||
-                (input.comment !== undefined && typeof input.comment !== "string"))))) refusal = "invalid_response";
-          if (refusal || !control || typeof input.requestId !== "string") {
+          const owner = questionOwner;
+          const requestId = input.requestId;
+          const question = typeof requestId === "string" ? questions.get(requestId) : undefined;
+          const current = () => owner === questionOwner && ownsQuestions() && runtime.localSessionId === input.sessionId &&
+            input.epoch === epoch && !!question && questions.get(question.requestId) === question;
+          const refusal = !owner || process.env.TAU_WORKER_NONCE || typeof input.sessionId !== "string" ||
+            input.sessionId !== runtime.localSessionId || !ownsQuestions() ? "unknown_owner" :
+            input.epoch !== epoch ? "stale_epoch" : answerRefusal([...questions.values()], input);
+          if (refusal || !owner || !question || typeof requestId !== "string") {
             sendTo(ws, { ...error("answer_question", refusal ?? "invalid_response"), sessionId: input.sessionId });
             break;
           }
-          const result = control.respond({
-            requestId: input.requestId, answers: input.answers, comment: input.comment, cancelled: input.cancelled,
-          });
-          // Settlement can synchronously emit closed before respond returns.
-          // Refresh authority even when an answer loses a race on another surface.
-          registerLocal();
-          sendTo(ws, { ...(result.success === true ? success("answer_question") : error("answer_question", result.error)),
+          const control = await terminalQuestions(PI_AGENT_DIR, owner.sessionId, owner.file);
+          const answer = input.cancelled === true
+            ? { requestId, answers: {}, comment: undefined, cancelled: true }
+            : { requestId, answers: input.answers, comment: input.comment, cancelled: undefined };
+          const reply = await control?.respond(answer, current);
+          const result = question.waitForAnswer === true && current() ? terminalResult(reply, ctx, answer) : reply;
+          sendTo(ws, { ...(result?.success ? success("answer_question") :
+            error("answer_question", result?.error ?? "question_control_unsupported")),
             sessionId: input.sessionId });
           break;
         }
@@ -3595,6 +3627,7 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
     if (revision !== startRevision) return;
     runtime.local = {
       epoch,
+      receiveQuestions,
       metadata: () => {
         const current = latestCtx ?? ctx;
         return { cwd: current.cwd, sessionFile: current.sessionManager.getSessionFile() || "",
@@ -3605,9 +3638,10 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
       execute: handleCommand,
       shutdown: () => (latestCtx ?? ctx).shutdown(),
     };
-    questionOwner = { ctx, sessionId: ctx.sessionManager.getSessionId(), file: ctx.sessionManager.getSessionFile() || "" };
-    questionIds.clear();
-    openedQuestionIds.clear();
+    questionOwner = { sessionId: ctx.sessionManager.getSessionId(), file: ctx.sessionManager.getSessionFile() || "" };
+    questions.clear();
+    discovering.clear();
+    questionsSupported = false;
     startServer(ctx);
   });
 
@@ -3625,8 +3659,8 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
     unsubscribeQuestionAsked();
     unsubscribeQuestionClosed();
     questionOwner = null;
-    questionIds.clear();
-    openedQuestionIds.clear();
+    questions.clear();
+    discovering.clear();
     if ("reason" in event && event.reason !== "quit") {
       if (runtime.peer) sendFrame(runtime.peer, { type: "unregister" });
       runtime.local = null;

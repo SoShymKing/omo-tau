@@ -1785,7 +1785,7 @@ describe("real Tau IPC recovery", () => {
     expect(await disconnected).toMatchObject({ sessionId: snapshot.sessionId });
   }, 20000);
 
-  test("preserves pending owner questions over blocked held attention and closes through respond", async () => {
+  test("preserves pending owner questions over blocked held attention and closes through official RPC", async () => {
     await start(false, false, true);
     const { snapshot } = await openWorker();
     const blocked = next(message => message.type === "event" &&
@@ -1812,6 +1812,13 @@ describe("real Tau IPC recovery", () => {
       questionControl: { supported: true },
     });
     expect(pending?.pendingQuestions).toEqual([question]);
+    const invalid = await fetch(`${base}/api/rpc`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ type: "answer_question", sessionId: snapshot.sessionId, epoch: snapshot.epoch,
+        requestId: question.requestId, answers: { choice: { selected: ["Forged"] } } }),
+    }).then(reply => reply.json());
+    expect(invalid).toMatchObject({ success: false, error: "invalid_response" });
+    expect((await client?.selectSession(sessionFile))?.pendingQuestions).toEqual([question]);
     await client?.selectSession(path.join(root, ".omo/agent/sessions/project/gateway.jsonl"));
     const advanced = next(message => message.type === "qa_clock_advanced");
     control({ type: "qa_advance_deadlines", sessionId: snapshot.sessionId });

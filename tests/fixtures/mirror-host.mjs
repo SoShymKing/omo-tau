@@ -96,6 +96,7 @@ let compactionSample;
 let pendingMessages = false;
 let continuationHeld = false;
 const pendingQuestions = [];
+let questionSupport = false;
 let autoCompactionEnabled = false;
 let heldPrompt;
 let personInputs = false;
@@ -483,24 +484,28 @@ input.on('line', async line => {
     return;
   }
   if (event.type === 'qa_question') {
-    ctx.questions = {
-      getPending: () => pendingQuestions,
-      respond(input) {
-        const index = pendingQuestions.findIndex(question => question.requestId === input.requestId);
-        if (index < 0) return { success: false, error: 'unknown_request' };
-        pendingQuestions.splice(index, 1);
-        const outcome = input.cancelled ? 'cancelled' : 'answered';
-        api.events.emit('ask-user:closed', { requestId: input.requestId, status: outcome });
-        return { success: true, requestId: input.requestId, outcome };
-      },
-    };
+    if (!questionSupport) throw new Error('Missing question capability');
     const question = { requestId: event.requestId, waitForAnswer: true,
       questions: [{ id: 'choice', header: 'Recovery question', question: 'Continue?',
         options: [{ label: 'Yes', description: 'Continue the session.' },
           { label: 'No', description: 'Stop the session.' }] }] };
-    pendingQuestions.push(question);
+    const frame = { type: 'extension_ui_request', method: 'question', id: randomUUID(), ...question };
+    pendingQuestions.push(frame);
     api.events.emit('ask-user:asked', { ctx, request: question });
+    console.log(JSON.stringify(frame));
     for (const handler of handlers.get('agent_settled') || []) await handler({ type: 'agent_settled' }, ctx);
+    return;
+  }
+  if (event.type === 'extension_ui_response') {
+    const index = pendingQuestions.findIndex(item => item.id === event.uiRequestId);
+    if (index < 0 || !event.answerId || (!event.cancelled && event.answers?.choice?.selected?.[0] !== 'Yes')) {
+      throw new Error('Incorrect official question answer');
+    }
+    const [{ requestId, id }] = pendingQuestions.splice(index, 1);
+    const outcome = event.cancelled ? 'cancelled' : 'answered';
+    api.events.emit('ask-user:closed', { requestId, status: outcome });
+    console.log(JSON.stringify({ type: 'question_resolved', requestId, id, outcome }));
+    console.log(JSON.stringify({ type: 'response', id: event.id, command: event.type, success: true, disposition: 'applied' }));
     return;
   }
   if (event.type === 'get_state' || event.type === 'set_auto_compaction') {
@@ -508,6 +513,7 @@ input.on('line', async line => {
     console.log(JSON.stringify({ type: 'response', command: event.type, id: event.id, success: true,
       ...(event.type === 'get_state' ? { data: {
         autoCompactionEnabled, thinkingLevel: 'off', isStreaming: !idle, sessionFile: file,
+        ...(questionSupport ? { pendingQuestions } : {}),
       } } : {}),
     }));
     return;
@@ -537,11 +543,12 @@ input.on('line', async line => {
   }
   if (event.type === 'get_protocol_info') {
     console.log(JSON.stringify({ type: 'response', id: event.id, success: true,
-      data: { capabilities: ['person_inputs'] } }));
+      data: { capabilities: ['person_inputs', 'question', 'ui_answer_ledger'] } }));
     return;
   }
   if (event.type === 'set_client_info') {
-    const accepted = event.capabilities?.length === 1 && event.capabilities[0] === 'person_inputs';
+    questionSupport = event.capabilities?.includes('question');
+    const accepted = questionSupport && event.capabilities.includes('person_inputs');
     personInputs = accepted;
     console.log(JSON.stringify({ type: 'response', id: event.id, success: accepted }));
     return;
