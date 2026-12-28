@@ -8,6 +8,25 @@ import { appendAttachments, appendGeneratedImages } from './attachments.js';
 
 const generatedImageMarker = /^Generated image: generated-images[/\\](ig_[A-Za-z0-9_-]+\.(?:png|jpeg|jpg|webp))(?:\r?\nRevised prompt: .+)?$/s;
 
+// Hosts store expanded skill instructions in the user text. Only shorten the
+// display/copy value, never the message used for delivery or reconciliation.
+function userDisplayText(text) {
+  if (!text) return '';
+  const commands = [];
+  let rest = text;
+  const skill = /^<skill name="([\w:-]+)" (?:location|path)="[^"]+">[\s\S]*?<\/skill>(?=\s|$)/;
+  for (let match; (match = skill.exec(rest));) {
+    commands.push(`/skill:${match[1]}`);
+    rest = rest.slice(match[0].length).trimStart();
+  }
+  if (commands.length) return [...commands, rest].filter(Boolean).join(' ');
+
+  // Older sessions wrap the arguments separately after an invocation notice.
+  const legacy = /^The user explicitly invoked the "([\w:-]+)" skill\.[^\n]*\n\s*<skill-instruction name="\1" location="[^"]+">[\s\S]*?<\/skill-instruction>\s*<user-request>([\s\S]*)<\/user-request>\s*$/.exec(text);
+  if (!legacy) return text;
+  return [`/skill:${legacy[1]}`, legacy[2].trim()].filter(Boolean).join(' ');
+}
+
 function assistantText(content) {
   const textParts = [];
   const markdownParts = [];
@@ -87,16 +106,17 @@ export class MessageRenderer {
 
     const div = document.createElement('div');
     div.className = `message user${isHistory ? ' history' : ''}`;
+    const text = userDisplayText(message.content);
     if (message.entryId) div.dataset.entryId = message.entryId;
     if (message.clientMessageId) div.dataset.clientMessageId = message.clientMessageId;
 
     div.innerHTML = `
-      <div class="message-content">${renderUserMarkdown(message.content)}</div>
+      <div class="message-content">${renderUserMarkdown(text)}</div>
       <button class="message-copy-btn" aria-label="Copy message"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
     `;
     const content = div.querySelector('.message-content');
     appendAttachments(content, [...(message.images || []), ...(message.attachments || [])], this.getSessionId());
-    this._setupCopyBtn(div, message.content);
+    this._setupCopyBtn(div, text);
     this.container.appendChild(div);
     this._renderMath(div);
     if (!isHistory) this.scrollToBottom();

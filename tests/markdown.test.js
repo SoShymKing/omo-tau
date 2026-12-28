@@ -62,6 +62,30 @@ describe('fenced code in the real markdown renderer', () => {
     expect(copied).toEqual([user, heading + '\n' + fence, streamed]);
   });
 
+  test('expanded skill commands show and copy only the invocation in live and saved messages', async () => {
+    const skill = '<skill name="demo" location="skills/demo/SKILL.md">\nPRIVATE_BODY\n</skill>';
+    const legacy = 'The user explicitly invoked the "demo" skill. Follow the instructions in <skill-instruction> as binding for this request, while respecting higher-priority instructions.\n\n'
+      + '<skill-instruction name="demo" location="skills/demo/SKILL.md">PRIVATE_BODY</skill-instruction>\n\n<user-request>요청</user-request>';
+    const example = `Example: \`${skill}\``;
+    const inputs = [`${skill}\n\n**요청**\n다음`, legacy, skill, example, '<skill name="demo">literal</skill>'];
+    const result = await view.evaluate(`(async () => {
+      const { MessageRenderer } = await import('/message-renderer.js');
+      const root = document.getElementById('messages');
+      const renderer = new MessageRenderer(root, () => {});
+      const copied = [];
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true, value: { writeText: async text => copied.push(text) },
+      });
+      for (const [i, content] of ${JSON.stringify(inputs)}.entries()) {
+        renderer.renderUserMessage({ content }, i !== 0);
+        root.lastElementChild.querySelector('.message-copy-btn').click();
+      }
+      return { copied, shown: [...root.querySelectorAll('.message-content')].slice(0, 3).map(el => el.textContent) };
+    })()`);
+    expect(result.shown).toEqual(['/skill:demo 요청\n다음', '/skill:demo 요청', '/skill:demo']);
+    expect(result.copied).toEqual(['/skill:demo **요청**\n다음', '/skill:demo 요청', '/skill:demo', ...inputs.slice(3)]);
+  });
+
   const cases = [
     ['standalone', fence, 'DIV'],
     ['leading spaces', '  ' + fence, 'DIV'],
