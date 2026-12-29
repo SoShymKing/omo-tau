@@ -187,8 +187,6 @@ window.addEventListener('resize', () => {
   viewportWidth = window.innerWidth;
   const anchor = historyState?.resizeAnchor;
   if (widthChanged && anchor && !followOutput && !historyState.scrollAnchor) {
-    // A breakpoint change can resize the header before ResizeObserver runs.
-    updateHistoryInsets();
     const { selector, offset } = anchor;
     const element = messagesContainer.querySelector(selector);
     if (element) alignHistoryElement(element, offset);
@@ -511,6 +509,8 @@ function restoreHistoryScrollAnchor() {
 }
 
 function alignHistoryElement(element, offset) {
+  // The header can change on reconnect or resize before ResizeObserver runs.
+  updateHistoryInsets();
   const top = Math.max(messagesContainer.getBoundingClientRect().top,
     document.querySelector('.header').getBoundingClientRect().bottom);
   messagesContainer.scrollTo({
