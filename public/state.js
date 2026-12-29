@@ -87,7 +87,7 @@ export class StateManager {
     if (!sessionFile) return null;
     if (!this.sessions.has(sessionFile)) {
       this.sessions.set(sessionFile, {
-        sessionFile, sessionId: null, draft: '', images: [], filePaths: [],
+        sessionFile, sessionId: null, draft: '', images: [], filePaths: [], pastes: [],
         queue: [], pendingPrompts: new Map(), userMessageIds: new Map(), lastMessageTimestamp: 0, status: 'ready',
         isStreaming: false, isCompacting: false, activeWakeSources: false, hasPendingMessages: false, awaitingPrompt: false,
         waitingForInput: false, continuationHeld: false, continuationState: null,

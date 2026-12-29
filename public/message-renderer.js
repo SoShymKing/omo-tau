@@ -46,6 +46,65 @@ function assistantText(content) {
   return { rawText: textParts.join('\n'), markdownParts, generatedImages };
 }
 
+// Older gateways return plain prompts. Retain the tab layout as a fallback.
+const pasteKey = 'tau-paste-layouts';
+const layouts = new Map();
+try {
+  for (const [key, lengths] of JSON.parse(sessionStorage.getItem(pasteKey) || '[]')) {
+    if (Array.isArray(lengths) && lengths.every(n => Number.isSafeInteger(n) && n >= 1000)) {
+      layouts.set(key, lengths);
+    }
+  }
+} catch { /* Storage can be unavailable. Live cards still work. */ }
+
+function layoutKey(sessionId, text) {
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
+  }
+  return `${sessionId}:${text.length}:${hash}`;
+}
+
+export function rememberPastes(sessionId, text, pastes) {
+  const key = layoutKey(sessionId, text);
+  layouts.delete(key);
+  layouts.set(key, pastes.map(paste => paste.length));
+  if (layouts.size > 200) layouts.delete(layouts.keys().next().value);
+  try { sessionStorage.setItem(pasteKey, JSON.stringify([...layouts])); }
+  catch { /* Keep the in-memory layout. */ }
+}
+
+export function splitPastes(sessionId, text, savedLengths) {
+  const plain = { instruction: text, pastes: [] };
+  if (!text || text.length < 1000) return plain;
+  const lengths = savedLengths ?? (layouts.size && layouts.get(layoutKey(sessionId, text)));
+  if (!Array.isArray(lengths)) return plain;
+  const pastes = [];
+  let end = text.length;
+  for (let i = lengths.length - 1; i >= 0; i--) {
+    if (!Number.isSafeInteger(lengths[i]) || lengths[i] < 1000) return plain;
+    const start = end - lengths[i];
+    if (start < 0 || (start && text.slice(start - 2, start) !== '\n\n')) return plain;
+    pastes.push(text.slice(start, end));
+    end = start ? start - 2 : 0;
+  }
+  return { instruction: text.slice(0, end), pastes: pastes.reverse() };
+}
+
+export function pasteCard(text, index) {
+  const card = document.createElement('details');
+  card.className = 'paste-card';
+  const summary = document.createElement('summary');
+  summary.textContent = `Pasted text${index ? ` ${index + 1}` : ''}.txt`;
+  const size = document.createElement('span');
+  size.textContent = `${Array.from(text).length.toLocaleString()} chars`;
+  summary.appendChild(size);
+  const body = document.createElement('pre');
+  body.textContent = text;
+  card.append(summary, body);
+  return card;
+}
+
 export class MessageRenderer {
   constructor(container, requestScroll, getSessionId = () => null) {
     this.container = container;
@@ -106,7 +165,8 @@ export class MessageRenderer {
 
     const div = document.createElement('div');
     div.className = `message user${isHistory ? ' history' : ''}`;
-    const text = userDisplayText(message.content);
+    const { instruction, pastes } = splitPastes(this.getSessionId(), message.content, message.pasteLengths);
+    const text = userDisplayText(instruction);
     if (message.entryId) div.dataset.entryId = message.entryId;
     if (message.clientMessageId) div.dataset.clientMessageId = message.clientMessageId;
 
@@ -115,8 +175,9 @@ export class MessageRenderer {
       <button class="message-copy-btn" aria-label="Copy message"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
     `;
     const content = div.querySelector('.message-content');
+    content.prepend(...pastes.map(pasteCard));
     appendAttachments(content, [...(message.images || []), ...(message.attachments || [])], this.getSessionId());
-    this._setupCopyBtn(div, text);
+    this._setupCopyBtn(div, pastes.length ? message.content : text);
     this.container.appendChild(div);
     this._renderMath(div);
     if (!isHistory) this.scrollToBottom();

@@ -27,6 +27,7 @@ import QRCode from "qrcode";
 import { HistoryWindow, HistoryCursorError, checkHistoryPath, fileSource, readHistoryPage,
   resolveSnapshotHistory } from "./session-history";
 import { NativeInput } from "./native-input";
+import { livePaste, pasteFile, pasteLayout, pastePage, savePaste } from "./paste-layouts";
 import { answerRefusal, isQuestion, terminalResult, type Question } from "./session-questions";
 import { terminalQuestions } from "./terminal-questions";
 import { generatedImageRequest, resolveGeneratedImage } from "./generated-image";
@@ -108,6 +109,7 @@ function findPublicDir(): string {
 const PI_AGENT_DIR = process.env.PI_CODING_AGENT_DIR || path.join(USER_HOME, ".omo", "agent");
 const SESSIONS_DIR = process.env.PI_CODING_AGENT_SESSION_DIR || path.join(PI_AGENT_DIR, "sessions");
 const INSTANCES_DIR = path.join(USER_HOME, ".omo", "tau-instances");
+const PASTES_DIR = path.join(USER_HOME, ".omo", "tau-pastes");
 
 type JsonObject = Record<string, unknown>;
 type Reply = (message: JsonObject) => void;
@@ -134,6 +136,7 @@ type LiveSession = {
   idleTimer: NodeJS.Timeout | null;
   child: ChildProcess | null;
   nativeQuestions?: readonly Question[];
+  livePastes?: Map<string, number[]>;
   startedAt: string;
 };
 type ClientSelection = {
@@ -838,7 +841,31 @@ export default function (pi: ExtensionAPI) {
     if (command.type === "answer_question" && command.epoch !== session.snapshot.epoch) {
       throw new Error("stale_epoch");
     }
-    return requestSession(session, command);
+    if (command.type !== "prompt" || !("pasteLengths" in command)) return requestSession(session, command);
+    const { pasteLengths, ...prompt } = command;
+    const layout = pasteLayout(prompt.message, pasteLengths);
+    if (!layout) return requestSession(session, prompt);
+
+    // The host can echo the message before acknowledging the command.
+    const live = session.livePastes ??= new Map<string, number[]>();
+    live.set(layout.key, layout.lengths);
+    const oldest = live.keys().next().value;
+    if (live.size > 200 && oldest !== undefined) live.delete(oldest);
+    session.pending++;
+    let accepted = false;
+    try {
+      const reply = await requestSession(session, prompt);
+      accepted = reply.success === true;
+      if (accepted) {
+        try { await savePaste(PASTES_DIR, fileKey(session.sessionFile), layout); }
+        catch { console.warn("[Mirror] Could not persist paste layout"); }
+      }
+      return reply;
+    } finally {
+      if (!accepted && live.get(layout.key) === layout.lengths) live.delete(layout.key);
+      session.pending--;
+      reevaluateIdle(session);
+    }
   }
 
   function sealedMessage(message: JsonObject): JsonObject {
@@ -850,6 +877,10 @@ export default function (pi: ExtensionAPI) {
   function publishSession(session: LiveSession, message: JsonObject, projected?: JsonObject) {
     // Status-only publishes are delivered by the canonical announceSession path.
     if (message.type === "session_status") return;
+    if (session.livePastes?.size) {
+      message = livePaste(message, session.livePastes);
+      if (projected) projected = livePaste(projected, session.livePastes);
+    }
     for (const client of clients) {
       const selection = runtime.selections.get(client);
       const view = selection?.pendingSessionId === session.sessionId ? selection.pendingView : selection?.view;
@@ -1306,6 +1337,10 @@ export default function (pi: ExtensionAPI) {
       const current = runtime.sessions.get(key);
       if (current && current !== session) throw new SessionDeleteError(409, "Session owner changed");
       deletion.unlink();
+      try { fs.unlinkSync(pasteFile(PASTES_DIR, key)); }
+      catch (error) {
+        if (!isObject(error) || error.code !== "ENOENT") console.warn("[Mirror] Could not remove paste layouts");
+      }
       runtime.sessions.delete(key);
       announceDeletion(session?.sessionFile ?? file);
     } finally {
@@ -1419,6 +1454,7 @@ export default function (pi: ExtensionAPI) {
       selection.buffer = [];
       const snapshot = parseSnapshot(await requestSession(session, { type: "mirror_sync_request",
         view: selection.pendingView, legacyEvents: needsLegacyEvents(session) }));
+      const page = await pastePage(snapshot, pasteFile(PASTES_DIR, fileKey(session.sessionFile)));
       if (revision !== selection.revision || ws.readyState !== WebSocket.OPEN) {
         reevaluateIdle(session);
         return;
@@ -1426,7 +1462,7 @@ export default function (pi: ExtensionAPI) {
       selection.sessionId = session.sessionId;
       selection.view = selection.pendingView;
       selection.pendingSessionId = null;
-      sendTo(ws, { ...(selection.view === CONVERSATION_VIEW ? sealedMessage(snapshot) : snapshot),
+      sendTo(ws, { ...(selection.view === CONVERSATION_VIEW ? sealedMessage(page) : page),
         id: command.id, sessionId: session.sessionId });
       const buffered = selection.buffer;
       selection.buffer = null;
@@ -3126,6 +3162,7 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
       } finally {
         await handle.close();
       }
+      if (isObject(page)) page = await pastePage(page, pasteFile(PASTES_DIR, fileKey(filePath)));
       if (res.destroyed) return;
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(page));

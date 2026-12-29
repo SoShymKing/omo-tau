@@ -3007,6 +3007,60 @@ body.hide-thinking .activity-group:not(.has-tools) { display: none; }
 
 .image-previews.hidden { display: none; }
 
+.paste-preview {
+  position: relative;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.paste-card {
+  max-width: 100%;
+  border: 1px solid currentColor;
+  border-color: color-mix(in srgb, currentColor 20%, transparent);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, currentColor 6%, transparent);
+  white-space: normal;
+}
+
+.paste-card:not(:last-child) { margin-bottom: 6px; }
+.paste-card summary {
+  padding: 10px 12px;
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 600;
+}
+.paste-card summary span {
+  margin-left: 10px;
+  font-size: 12px;
+  font-weight: 400;
+  opacity: .8;
+  white-space: nowrap;
+}
+.paste-card pre {
+  margin: 0;
+  padding: 0 12px 10px;
+  max-height: 40vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 12px/1.5 monospace;
+}
+.paste-preview .paste-card { margin: 0; }
+.paste-preview summary { padding-right: 40px; }
+.paste-preview pre { max-height: 110px; }
+.paste-preview .image-preview-remove {
+  opacity: 1;
+  width: 32px;
+  height: 32px;
+  top: 5px;
+  right: 5px;
+  color: inherit;
+  background: transparent;
+  font-size: 14px;
+}
+.paste-preview .image-preview-remove:hover { background: var(--border); }
+
 .image-preview {
   position: relative;
   width: 64px;

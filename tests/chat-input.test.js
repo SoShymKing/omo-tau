@@ -162,6 +162,35 @@ describe('chat input in the real application', () => {
   afterEach(async () => { if (view) await view.close(); });
   afterAll(() => gateway?.close());
 
+  test('queued paste keeps the instruction visible and delivers only retained text', async () => {
+    await open(320, true);
+    await deliver([{ type: 'agent_start' }]);
+    expect(await evaluate(() => {
+      const input = document.getElementById('message-input');
+      function paste(text) {
+        const clipboardData = new DataTransfer();
+        clipboardData.setData('text/plain', text);
+        const event = new ClipboardEvent('paste', { clipboardData, cancelable: true });
+        input.dispatchEvent(event);
+        return event.defaultPrevented;
+      }
+      return [paste('😀'.repeat(999)), paste('x'.repeat(1000)), paste('<b>'.repeat(400))];
+    })).toEqual([false, true, true]);
+    await view.click('.paste-preview .image-preview-remove');
+    await view.click('#message-input');
+    await view.cdp('Input.insertText', { text: 'review' });
+    await view.click('#send-btn');
+    expect(await evaluate(() => document.querySelector('.queued-msg-text').textContent))
+      .toBe('review · Pasted text.txt');
+    await deliver([{ type: 'agent_end' }]);
+    expect(await evaluate(() => {
+      const card = document.querySelector('.message.user .paste-card');
+      return { open: card.open, text: card.querySelector('pre').textContent,
+        prompts: qaPrompts, errors: qaErrors };
+    })).toEqual({ open: false, text: '<b>'.repeat(400),
+      prompts: ['review\n\n' + '<b>'.repeat(400)], errors: [] });
+  });
+
   test.each([390, 844])('touch Return inserts a newline and Send submits at width %i', async width => {
     await open(width, true);
     await view.click('#message-input');

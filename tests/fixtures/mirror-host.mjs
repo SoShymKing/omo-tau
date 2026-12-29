@@ -244,6 +244,16 @@ const api = {
     handlers.set(name, [...(handlers.get(name) || []), handler]);
   },
   registerCommand() {},
+  sendUserMessage(content) {
+    const message = { role: 'user', timestamp: Date.now(),
+      content: typeof content === 'string' ? [{ type: 'text', text: content }] : content };
+    const entry = { type: 'message', id: randomUUID(), message };
+    records.push(entry);
+    appendFileSync(file, JSON.stringify(entry) + '\n');
+    for (const type of ['message_start', 'message_end']) {
+      for (const handler of handlers.get(type) || []) handler({ type, message }, ctx);
+    }
+  },
   getThinkingLevel: () => 'off',
   getSessionName: () => sessionRead('title', records.findLast(entry => entry.type === 'session_info')?.name),
   setSessionName(name) {
