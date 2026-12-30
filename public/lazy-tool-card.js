@@ -12,7 +12,11 @@ export class LazyToolCardRenderer extends ToolCardRenderer {
   }
 
   createHistoryCard(summary) { return this.updateToolCard(summary); }
-  createToolCard(summary) { return this.updateToolCard(summary); }
+  createToolCard(summary) {
+    const model = this.updateToolCard(summary);
+    this.requestScroll();
+    return model;
+  }
 
   updateToolCard(summary, deferPaint = false) {
     let model = this.toolCards.get(summary.toolCallId);
@@ -130,7 +134,10 @@ export class LazyToolCardRenderer extends ToolCardRenderer {
     const request = { key, controller: new AbortController() };
     model.request = request;
     const body = model.body;
+    const refreshing = !!model.loadedKey;
     body.textContent = 'Loading tool details...';
+    // Replacing a tall result can clamp the scrollport before the reply arrives.
+    if (refreshing) this.requestScroll();
     try {
       const detail = await this.detailClient.view(model.data, request.controller.signal);
       if (model.request !== request || request.controller.signal.aborted || key !== detailKey(model.data)) return;
@@ -148,6 +155,7 @@ export class LazyToolCardRenderer extends ToolCardRenderer {
     } finally {
       if (model.request === request) {
         model.request = null;
+        if (refreshing) this.requestScroll();
         if (model.expanded && !model.paintDeferred && key !== detailKey(model.data)) this.load(model);
       }
     }

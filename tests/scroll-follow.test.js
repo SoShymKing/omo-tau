@@ -161,6 +161,29 @@ afterEach(async () => {
   gateway?.close();
 });
 
+test('keeps following after a transient layout change in width', async () => {
+  entries.forEach(entry => { entry.message.content += ' Reading context.'.repeat(30); });
+  await open(600);
+  const before = await position();
+  const clamped = await evaluate(() => {
+    const root = document.getElementById('messages');
+    root.style.width = '1100px';
+    // Read the intermediate layout without scrolling. The browser clamps the old bottom.
+    const top = root.scrollTop;
+    root.style.width = '';
+    return top;
+  });
+  expect(clamped).toBeLessThan(before.top);
+  await rendered();
+  const restored = await position();
+  await deliver(response());
+  const after = await position();
+  expect(restored.gap).toBeLessThanOrEqual(1);
+  expect(after.gap).toBeLessThanOrEqual(1);
+  expect(after.top).toBeGreaterThan(restored.top);
+  expect(after.errors).toEqual([]);
+});
+
 test.each([390, 1440])('keeps manual reading paused after a small reversal at width %i', async width => {
   await open(width);
   await scrollToGap(45);
@@ -190,6 +213,22 @@ test.each([390, 1440])('preserves reading position while reconnecting the same s
   const after = await position();
   expect(after.top).toBe(before.top);
   expect(after.errors).toEqual([]);
+});
+
+test('restores the reading anchor when the working header returns after reconnect', async () => {
+  gateway.setSnapshot({ isStreaming: true, status: 'working' });
+  await open(390);
+  await scrollToGap(245);
+  const before = await reading(true);
+  const selection = gateway.nextSelection();
+  gateway.disconnect();
+  await selection;
+  await rendered();
+  gateway.acknowledge();
+  await ready();
+  const after = await reading(true);
+  expect(after.text).toBe(before.text);
+  expect(Math.abs(after.offset - before.offset)).toBeLessThanOrEqual(1);
 });
 
 test.each([390, 1440])('notifications respect paused reading at width %i', async width => {

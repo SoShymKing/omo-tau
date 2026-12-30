@@ -187,8 +187,6 @@ window.addEventListener('resize', () => {
   viewportWidth = window.innerWidth;
   const anchor = historyState?.resizeAnchor;
   if (widthChanged && anchor && !followOutput && !historyState.scrollAnchor) {
-    // A breakpoint change can resize the header before ResizeObserver runs.
-    updateHistoryInsets();
     const { selector, offset } = anchor;
     const element = messagesContainer.querySelector(selector);
     if (element) alignHistoryElement(element, offset);
@@ -511,6 +509,8 @@ function restoreHistoryScrollAnchor() {
 }
 
 function alignHistoryElement(element, offset) {
+  // The header can change on reconnect or resize before ResizeObserver runs.
+  updateHistoryInsets();
   const top = Math.max(messagesContainer.getBoundingClientRect().top,
     document.querySelector('.header').getBoundingClientRect().bottom);
   messagesContainer.scrollTo({
@@ -546,6 +546,12 @@ function requestRenderScroll() {
   pendingScroll = true;
   if (!explicitSmoothScroll && !isFlushingRender) scheduleRender();
 }
+
+// The scrollport can shrink and regrow between paints without a window resize.
+// Content renderers request their own corrections; don't follow unrelated DOM edits.
+const historyLayout = new MutationObserver(requestRenderScroll);
+historyLayout.observe(messagesContainer, { attributeFilter: ['style'] });
+messagesContainer.addEventListener('load', requestRenderScroll, true);
 
 function flushMessagePaint(element, batch = pendingMessagePaints) {
   const snapshot = batch.get(element);
@@ -596,6 +602,8 @@ function flushRender() {
       messagesContainer.scrollTop = messagesContainer.scrollHeight;
       lastScrollTop = messagesContainer.scrollTop;
       messagesContainer.style.setProperty('scroll-behavior', behavior, priority);
+      // Don't schedule another frame for our own scroll-behavior changes.
+      historyLayout.takeRecords();
     }
     // Keep motion-time demand until native scrollend can consume it.
     if (!explicitSmoothScroll) pendingScroll = false;
@@ -734,13 +742,14 @@ window.addEventListener('pageshow', event => {
 // Scroll-to-bottom button + new message indicator
 // ═══════════════════════════════════════
 
+let draggingHistory = false;
 messagesContainer.addEventListener('scroll', () => {
   const top = messagesContainer.scrollTop;
   // Keep the original fractional offset across rounded, programmatic scrolls.
   if (historyState && top !== lastScrollTop) historyState.resizeAnchor = null;
   const distance = messagesContainer.scrollHeight - top - messagesContainer.clientHeight;
-  // Collapsing a completed card can clamp the viewport to its new bottom.
-  if (top < lastScrollTop && distance > 1) {
+  // A pending layout correction owns a clamp, not a deliberate scroll away.
+  if (top < lastScrollTop && distance > 1 && (!pendingScroll || draggingHistory)) {
     followOutput = false;
     explicitSmoothScroll = false;
     pendingScroll = false;
@@ -771,11 +780,24 @@ messagesContainer.addEventListener('wheel', event => {
   if (event.deltaY < 0 || explicitSmoothScroll || historyState?.scrollAnchor) interruptRenderScroll();
 }, { passive: true });
 messagesContainer.addEventListener('touchstart', () => {
+  draggingHistory = true;
   if (explicitSmoothScroll || historyState?.scrollAnchor) interruptRenderScroll();
 }, { passive: true });
-messagesContainer.addEventListener('pointerdown', () => {
+messagesContainer.addEventListener('pointerdown', event => {
+  if (event.pointerType === 'mouse') draggingHistory = true;
   if (explicitSmoothScroll || historyState?.scrollAnchor) interruptRenderScroll();
 });
+function endHistoryDrag() {
+  draggingHistory = false;
+}
+window.addEventListener('pointerup', endHistoryDrag);
+window.addEventListener('pointercancel', event => {
+  // Native touch panning cancels the pointer before the first scroll event.
+  if (event.pointerType !== 'touch') endHistoryDrag();
+});
+window.addEventListener('touchend', endHistoryDrag);
+window.addEventListener('touchcancel', endHistoryDrag);
+window.addEventListener('blur', endHistoryDrag);
 messagesContainer.addEventListener('keydown', event => {
   if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) ||
       ((explicitSmoothScroll || historyState?.scrollAnchor) &&

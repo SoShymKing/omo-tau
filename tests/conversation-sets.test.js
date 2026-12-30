@@ -538,6 +538,42 @@ test('retains the sidecar instruction once while extending its set and adding an
   expect(layout.instructionGap).toBeCloseTo(layout.ordinaryGap, 0);
 });
 
+test('keeps following after a transient layout change during tool detail refresh', async () => {
+  let revision = 0;
+  const history = Array.from({ length: 40 }, (_, i) => answer(`previous-${i}`, `Previous ${i}`));
+  await open({
+    ...page([instruction, ...history, call, answer('last', 'Reading context. '.repeat(500))], null, false),
+    detailHandler: () => Response.json({
+      output: `Version ${++revision}\n` + 'Output line\n'.repeat(80), attachments: [],
+    }),
+  });
+  await observe(() => document.querySelector('.tool-card-toggle'),
+    () => document.querySelector('.activity-summary').click());
+  await observe(() => document.querySelector('.tool-output'),
+    () => document.querySelector('.tool-card-toggle').click());
+  const gap = () => evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {
+    const root = document.getElementById('messages');
+    resolve(root.scrollHeight - root.clientHeight - root.scrollTop);
+  }))));
+  await evaluate(() => {
+    const root = document.getElementById('messages');
+    root.scrollTo({ top: root.scrollHeight, behavior: 'instant' });
+    qaSocket.addEventListener('message', event => {
+      // Force layout while the old detail is replaced by the loading placeholder.
+      if (JSON.parse(event.data).event?.type === 'tool_execution_end') void root.scrollTop;
+    });
+  });
+  expect(await gap()).toBeLessThanOrEqual(1);
+  gateway.send([{ type: 'tool_execution_end', toolCallId: 'one', tool: { ...summary, revision: 2 } }]);
+  await observe(() => document.querySelector('.tool-output')?.textContent.startsWith('Version 2'));
+  const refreshed = await gap();
+  gateway.send([{ type: 'message_start', message: { role: 'assistant', content: [] } },
+    { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Next answer' } }]);
+  await observe(() => document.querySelector('.message-content.streaming')?.textContent === 'Next answer');
+  expect(refreshed).toBeLessThanOrEqual(1);
+  expect(await gap()).toBeLessThanOrEqual(1);
+});
+
 test('restores the explicitly opened tool after a same-session reconnect', async () => {
   const entries = [instruction, call, answer('latest-answer', 'Latest answer')];
   await open({ entries, conversation: metadata(entries, ['latest', 'latest', 'latest'],
